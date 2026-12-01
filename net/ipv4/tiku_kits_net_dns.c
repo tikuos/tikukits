@@ -155,10 +155,11 @@ static struct dns_cache_entry dns_cache[TIKU_KITS_NET_DNS_CACHE_SIZE];
  * parts stay in .bss -- same pattern as TIKU_KITS_NET_TCP_BUF_ATTR). */
 #ifdef PLATFORM_MSP430
 __attribute__((section(".persistent"), aligned(2)))
+static uint8_t dns_rx_buf[100];
 #else
 __attribute__((aligned(2)))
+static uint8_t dns_rx_buf[512];
 #endif
-static uint8_t dns_rx_buf[100];
 
 /** Length of data in dns_rx_buf (set by UDP callback). */
 static uint16_t dns_rx_len;
