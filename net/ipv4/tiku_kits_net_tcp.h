@@ -250,7 +250,7 @@
 #ifndef TIKU_KITS_NET_TCP_BUF_PERSIST
 #if defined(PLATFORM_AMBIQ) || defined(PLATFORM_RP2350) || \
     defined(PLATFORM_NORDIC) || defined(PLATFORM_ESP32P4) || \
-    defined(PLATFORM_ESP32C6)
+    defined(PLATFORM_ESP32C6) || defined(PLATFORM_ESP32C61)
 /* Nordic joins the .bss group for the inverse reason: its .persistent is
  * REAL RRAM behind the RRAMC WEN gate (not a mirror), so a churning TCP
  * pool there is NVM wear plus a precise bus fault on any unbracketed
@@ -280,7 +280,7 @@
  * `help`) fits the TX pool without churn.  MSP430 keeps the lean defaults
  * below.  All sizes stay #ifndef so a build can still override either way.
  */
-#if defined(PLATFORM_NORDIC)
+#if defined(PLATFORM_NORDIC) || defined(PLATFORM_ESP32C61)
 /* The advertised receive window (rx_free of this buffer) must comfortably
  * exceed the peer's segment size: the https builds run MTU 576 (MSS 536),
  * and with this stack's in-order-only reassembly a 512 B window -- SMALLER
