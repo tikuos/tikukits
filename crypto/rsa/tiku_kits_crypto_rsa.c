@@ -17,12 +17,16 @@
 #include "tiku_kits_crypto_rsa.h"
 #include "../tiku_kits_crypto_bn.h"
 #include "../sha256/tiku_kits_crypto_sha256.h"
+#include "../tiku_kits_crypto_lock.h"
 #include <string.h>
 
 #define ML   (TIKU_KITS_CRYPTO_RSA_MAX_BYTES / 4)   /* max limbs (128) */
 #define HLEN 32                                      /* SHA-256 digest */
 
 typedef uint32_t bn[ML];
+
+/* Held across a verify: the bignums and encodings below are static. */
+TIKU_KITS_CRYPTO_LOCK(rsa_lock);
 
 /* ---- variable-width bignum (k limbs) ----------------------------------- */
 
@@ -212,8 +216,13 @@ int tiku_kits_crypto_rsa_pkcs1_sha256_verify(const uint8_t *n, size_t nlen,
                                              const uint8_t *sig, size_t siglen,
                                              const uint8_t hash32[32])
 {
-    return pkcs1_check(n, nlen, e, elen, sig, siglen,
-                       SHA256_DI, sizeof SHA256_DI, hash32, 32);
+    int rc;
+
+    TIKU_KITS_CRYPTO_HOLD(rsa_lock);
+    rc = pkcs1_check(n, nlen, e, elen, sig, siglen,
+                     SHA256_DI, sizeof SHA256_DI, hash32, 32);
+    TIKU_KITS_CRYPTO_RELEASE(rsa_lock);
+    return rc;
 }
 
 int tiku_kits_crypto_rsa_pkcs1_sha384_verify(const uint8_t *n, size_t nlen,
@@ -221,8 +230,13 @@ int tiku_kits_crypto_rsa_pkcs1_sha384_verify(const uint8_t *n, size_t nlen,
                                              const uint8_t *sig, size_t siglen,
                                              const uint8_t hash48[48])
 {
-    return pkcs1_check(n, nlen, e, elen, sig, siglen,
-                       SHA384_DI, sizeof SHA384_DI, hash48, 48);
+    int rc;
+
+    TIKU_KITS_CRYPTO_HOLD(rsa_lock);
+    rc = pkcs1_check(n, nlen, e, elen, sig, siglen,
+                     SHA384_DI, sizeof SHA384_DI, hash48, 48);
+    TIKU_KITS_CRYPTO_RELEASE(rsa_lock);
+    return rc;
 }
 
 /* ---- PSS (MGF1-SHA-256) ------------------------------------------------- */
@@ -256,10 +270,11 @@ static void mgf1(uint8_t *mask, size_t masklen, const uint8_t *seed, size_t seed
     }
 }
 
-int tiku_kits_crypto_rsa_pss_sha256_verify(const uint8_t *n, size_t nlen,
-                                           const uint8_t *e, size_t elen,
-                                           const uint8_t *sig, size_t siglen,
-                                           const uint8_t mhash32[32])
+/* tiku_kits_crypto_rsa_pss_sha256_verify() with rsa_lock held. */
+static int pss_sha256_verify(const uint8_t *n, size_t nlen,
+                             const uint8_t *e, size_t elen,
+                             const uint8_t *sig, size_t siglen,
+                             const uint8_t mhash32[32])
 {
     static uint8_t em[TIKU_KITS_CRYPTO_RSA_MAX_BYTES];           /* off-stack */
     static uint8_t dbmask[TIKU_KITS_CRYPTO_RSA_MAX_BYTES];
@@ -322,4 +337,17 @@ int tiku_kits_crypto_rsa_pss_sha256_verify(const uint8_t *n, size_t nlen,
 
     return (memcmp(hprime, H, HLEN) == 0) ? TIKU_KITS_CRYPTO_RSA_OK
                                           : TIKU_KITS_CRYPTO_RSA_BAD;
+}
+
+int tiku_kits_crypto_rsa_pss_sha256_verify(const uint8_t *n, size_t nlen,
+                                           const uint8_t *e, size_t elen,
+                                           const uint8_t *sig, size_t siglen,
+                                           const uint8_t mhash32[32])
+{
+    int rc;
+
+    TIKU_KITS_CRYPTO_HOLD(rsa_lock);
+    rc = pss_sha256_verify(n, nlen, e, elen, sig, siglen, mhash32);
+    TIKU_KITS_CRYPTO_RELEASE(rsa_lock);
+    return rc;
 }

@@ -19,6 +19,7 @@
 
 #include "tiku_kits_crypto_p384.h"
 #include "../tiku_kits_crypto_bn.h"
+#include "../tiku_kits_crypto_lock.h"
 #include <string.h>
 
 #define NL  12   /* 384-bit numbers as 12 x 32-bit limbs */
@@ -164,6 +165,10 @@ static mont_ctx FP, FN;
 static bn       MG_X, MG_Y;
 static int      p384_ready;
 
+/* Held across a verify: the contexts above and the point scratch below are
+ * static, and p384_setup() runs once under it. */
+TIKU_KITS_CRYPTO_LOCK(p384_lock);
+
 static void fp_add(bn o,const bn a,const bn b){ uint32_t c=bn_add(o,a,b); bn t; if(c||bn_geq(o,FP.m)){bn_sub(t,o,FP.m);bn_copy(o,t);} }
 static void fp_sub(bn o,const bn a,const bn b){ uint32_t bw=bn_sub(o,a,b); bn t; if(bw){bn_add(t,o,FP.m);bn_copy(o,t);} }
 static void fp_mul(bn o,const bn a,const bn b){ mont_mul(o,a,b,&FP); }
@@ -254,9 +259,10 @@ static void p384_setup(void)
 
 /* ---- ECDSA verify ------------------------------------------------------- */
 
-int tiku_kits_crypto_p384_ecdsa_verify(const uint8_t qx[48], const uint8_t qy[48],
-                                       const uint8_t *hash, size_t hashlen,
-                                       const uint8_t r[48], const uint8_t s[48])
+/* tiku_kits_crypto_p384_ecdsa_verify() with p384_lock held. */
+static int ecdsa_verify(const uint8_t qx[48], const uint8_t qy[48],
+                        const uint8_t *hash, size_t hashlen,
+                        const uint8_t r[48], const uint8_t s[48])
 {
     static bn  rr, ss, e, w, u1, u2, qxn, qyn;
     static jpt G, Q, T1, T2, Rp;
@@ -315,4 +321,16 @@ int tiku_kits_crypto_p384_ecdsa_verify(const uint8_t qx[48], const uint8_t qy[48
     bn_copy(xmod, x_aff);
     if (bn_geq(xmod, FN.m)) { bn t; bn_sub(t, xmod, FN.m); bn_copy(xmod, t); }
     return bn_eq(xmod, rr) ? TIKU_KITS_CRYPTO_P384_OK : TIKU_KITS_CRYPTO_P384_BAD;
+}
+
+int tiku_kits_crypto_p384_ecdsa_verify(const uint8_t qx[48], const uint8_t qy[48],
+                                       const uint8_t *hash, size_t hashlen,
+                                       const uint8_t r[48], const uint8_t s[48])
+{
+    int rc;
+
+    TIKU_KITS_CRYPTO_HOLD(p384_lock);
+    rc = ecdsa_verify(qx, qy, hash, hashlen, r, s);
+    TIKU_KITS_CRYPTO_RELEASE(p384_lock);
+    return rc;
 }

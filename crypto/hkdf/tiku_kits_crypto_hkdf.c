@@ -19,6 +19,7 @@
 /*---------------------------------------------------------------------------*/
 
 #include "tiku_kits_crypto_hkdf.h"
+#include "../tiku_kits_crypto_lock.h"
 #include <string.h>
 
 /*---------------------------------------------------------------------------*/
@@ -42,6 +43,9 @@
  * Round up to 64 for safety.
  */
 #define HKDF_LABEL_BUF_SIZE     64
+
+/** Held across an expand: its scratch buffers are static. */
+TIKU_KITS_CRYPTO_LOCK(hkdf_lock);
 
 /*---------------------------------------------------------------------------*/
 /* PUBLIC API                                                                */
@@ -80,11 +84,12 @@ int tiku_kits_crypto_hkdf_extract(const uint8_t *salt,
 
 /*---------------------------------------------------------------------------*/
 
-int tiku_kits_crypto_hkdf_expand(const uint8_t *prk,
-                                 const uint8_t *info,
-                                 uint16_t info_len,
-                                 uint8_t *okm,
-                                 uint16_t okm_len)
+/** @brief tiku_kits_crypto_hkdf_expand() with hkdf_lock held. */
+static int hkdf_expand(const uint8_t *prk,
+                       const uint8_t *info,
+                       uint16_t info_len,
+                       uint8_t *okm,
+                       uint16_t okm_len)
 {
     /*
      * T(0) = empty
@@ -186,6 +191,18 @@ int tiku_kits_crypto_hkdf_expand(const uint8_t *prk,
     memset(hmac_input, 0, sizeof(hmac_input));
 
     return TIKU_KITS_CRYPTO_OK;
+}
+
+int tiku_kits_crypto_hkdf_expand(const uint8_t *prk, const uint8_t *info,
+                                 uint16_t info_len, uint8_t *okm,
+                                 uint16_t okm_len)
+{
+    int rc;
+
+    TIKU_KITS_CRYPTO_HOLD(hkdf_lock);
+    rc = hkdf_expand(prk, info, info_len, okm, okm_len);
+    TIKU_KITS_CRYPTO_RELEASE(hkdf_lock);
+    return rc;
 }
 
 /*---------------------------------------------------------------------------*/

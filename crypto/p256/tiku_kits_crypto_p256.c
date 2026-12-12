@@ -23,6 +23,7 @@
 
 #include "tiku_kits_crypto_p256.h"
 #include "../tiku_kits_crypto_bn.h"
+#include "../tiku_kits_crypto_lock.h"
 #include <string.h>
 
 #define NL  8   /* number of 32-bit limbs in a 256-bit number */
@@ -211,6 +212,10 @@ static bn       MG_X, MG_Y;  /* base point G in Montgomery (field) form */
 static bn       MB, MONE;    /* b and 1 in Montgomery (field) form */
 static int      p256_ready;
 
+/* Held across a public call: the contexts above and the point scratch below
+ * are static, and p256_setup() runs once under it. */
+TIKU_KITS_CRYPTO_LOCK(p256_lock);
+
 /* o = a + b mod m, for a, b < m: the sum less m kept unless that borrowed
  * from a sum that did not carry. */
 static void mod_add(bn o, const bn a, const bn b, const bn m)
@@ -339,13 +344,13 @@ static void p256_setup(void)
 
 /* ---- ECDSA verify ------------------------------------------------------- */
 
-int tiku_kits_crypto_p256_ecdsa_verify(const uint8_t qx[32], const uint8_t qy[32],
-                                       const uint8_t *hash, size_t hashlen,
-                                       const uint8_t r[32], const uint8_t s[32])
+/* tiku_kits_crypto_p256_ecdsa_verify() with p256_lock held. */
+static int ecdsa_verify(const uint8_t qx[32], const uint8_t qy[32],
+                        const uint8_t *hash, size_t hashlen,
+                        const uint8_t r[32], const uint8_t s[32])
 {
-    /* static (not stack): verify is non-reentrant; keeps the deep EC point
-     * math off the (small) caller stack on 32-bit targets -- same rationale
-     * as the RSA buffers. */
+    /* static (not stack), under p256_lock: keeps the deep EC point math off
+     * the (small) caller stack on 32-bit targets, as the RSA buffers do. */
     static bn  rr, ss, e, w, u1, u2, qxn, qyn;
     static jpt G, Q, T1, T2, Rp;
     static bn  zinv, z2, x_aff, xmod;
@@ -405,6 +410,18 @@ int tiku_kits_crypto_p256_ecdsa_verify(const uint8_t qx[32], const uint8_t qy[32
     bn_copy(xmod, x_aff);
     if (bn_geq(xmod, FN.m)) { bn t; bn_sub(t, xmod, FN.m); bn_copy(xmod, t); }
     return bn_eq(xmod, rr) ? TIKU_KITS_CRYPTO_P256_OK : TIKU_KITS_CRYPTO_P256_BAD;
+}
+
+int tiku_kits_crypto_p256_ecdsa_verify(const uint8_t qx[32], const uint8_t qy[32],
+                                       const uint8_t *hash, size_t hashlen,
+                                       const uint8_t r[32], const uint8_t s[32])
+{
+    int rc;
+
+    TIKU_KITS_CRYPTO_HOLD(p256_lock);
+    rc = ecdsa_verify(qx, qy, hash, hashlen, r, s);
+    TIKU_KITS_CRYPTO_RELEASE(p256_lock);
+    return rc;
 }
 
 /* ---- secret scalars ----------------------------------------------------- */
@@ -617,10 +634,16 @@ static int public_progress(const uint8_t priv[32], uint8_t pub[65],
 
 int tiku_kits_crypto_p256_public(const uint8_t priv[32], uint8_t pub[65])
 {
-    return public_progress(priv, pub, NULL, NULL);
+    int rc;
+
+    TIKU_KITS_CRYPTO_HOLD(p256_lock);
+    rc = public_progress(priv, pub, NULL, NULL);
+    TIKU_KITS_CRYPTO_RELEASE(p256_lock);
+    return rc;
 }
 
-int tiku_kits_crypto_p256_ecdh_keypair_progress(const uint8_t seed[32],
+/* tiku_kits_crypto_p256_ecdh_keypair_progress() with p256_lock held. */
+static int keypair_progress(const uint8_t seed[32],
     uint8_t priv[32], uint8_t pub[65],
     tiku_kits_crypto_p256_progress_fn progress, void *context)
 {
@@ -633,13 +656,26 @@ int tiku_kits_crypto_p256_ecdh_keypair_progress(const uint8_t seed[32],
     return public_progress(priv, pub, progress, context);
 }
 
+int tiku_kits_crypto_p256_ecdh_keypair_progress(const uint8_t seed[32],
+    uint8_t priv[32], uint8_t pub[65],
+    tiku_kits_crypto_p256_progress_fn progress, void *context)
+{
+    int rc;
+
+    TIKU_KITS_CRYPTO_HOLD(p256_lock);
+    rc = keypair_progress(seed, priv, pub, progress, context);
+    TIKU_KITS_CRYPTO_RELEASE(p256_lock);
+    return rc;
+}
+
 int tiku_kits_crypto_p256_ecdh_keypair(const uint8_t seed[32],
                                        uint8_t priv[32], uint8_t pub[65])
 {
     return tiku_kits_crypto_p256_ecdh_keypair_progress(seed, priv, pub, NULL, NULL);
 }
 
-int tiku_kits_crypto_p256_ecdh_shared_progress(const uint8_t priv[32],
+/* tiku_kits_crypto_p256_ecdh_shared_progress() with p256_lock held. */
+static int shared_progress(const uint8_t priv[32],
     const uint8_t peer[65], uint8_t out_x[32],
     tiku_kits_crypto_p256_progress_fn progress, void *context)
 {
@@ -661,6 +697,18 @@ int tiku_kits_crypto_p256_ecdh_shared_progress(const uint8_t priv[32],
     return rc == 0 ? TIKU_KITS_CRYPTO_P256_OK : TIKU_KITS_CRYPTO_P256_BAD;
 }
 
+int tiku_kits_crypto_p256_ecdh_shared_progress(const uint8_t priv[32],
+    const uint8_t peer[65], uint8_t out_x[32],
+    tiku_kits_crypto_p256_progress_fn progress, void *context)
+{
+    int rc;
+
+    TIKU_KITS_CRYPTO_HOLD(p256_lock);
+    rc = shared_progress(priv, peer, out_x, progress, context);
+    TIKU_KITS_CRYPTO_RELEASE(p256_lock);
+    return rc;
+}
+
 int tiku_kits_crypto_p256_ecdh_shared(const uint8_t priv[32],
                                       const uint8_t peer[65], uint8_t out_x[32])
 {
@@ -671,10 +719,11 @@ int tiku_kits_crypto_p256_ecdh_shared(const uint8_t priv[32],
 
 #define NONCE_TRIES 64   /* candidates before a nonce source counts as broken */
 
-int tiku_kits_crypto_p256_ecdsa_sign_nonce(const uint8_t priv[32],
-                                           const uint8_t *hash, size_t hashlen,
-                                           tiku_kits_crypto_p256_nonce_fn nonce,
-                                           void *ctx, uint8_t r[32], uint8_t s[32])
+/* tiku_kits_crypto_p256_ecdsa_sign_nonce() with p256_lock held. */
+static int sign_nonce(const uint8_t priv[32],
+                      const uint8_t *hash, size_t hashlen,
+                      tiku_kits_crypto_p256_nonce_fn nonce,
+                      void *ctx, uint8_t r[32], uint8_t s[32])
 {
     static bn  d, e, k, ki, rr, ss, t, u, gx, gy;
     static ppt G, R;
@@ -718,5 +767,18 @@ int tiku_kits_crypto_p256_ecdsa_sign_nonce(const uint8_t priv[32],
     wipe(d, sizeof d); wipe(k, sizeof k); wipe(ki, sizeof ki);
     wipe(t, sizeof t); wipe(u, sizeof u); wipe(kb, sizeof kb);
     wipe(&R, sizeof R);
+    return rc;
+}
+
+int tiku_kits_crypto_p256_ecdsa_sign_nonce(const uint8_t priv[32],
+                                           const uint8_t *hash, size_t hashlen,
+                                           tiku_kits_crypto_p256_nonce_fn nonce,
+                                           void *ctx, uint8_t r[32], uint8_t s[32])
+{
+    int rc;
+
+    TIKU_KITS_CRYPTO_HOLD(p256_lock);
+    rc = sign_nonce(priv, hash, hashlen, nonce, ctx, r, s);
+    TIKU_KITS_CRYPTO_RELEASE(p256_lock);
     return rc;
 }

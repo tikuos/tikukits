@@ -28,6 +28,7 @@
 /*---------------------------------------------------------------------------*/
 
 #include "tiku_kits_crypto_hmac.h"
+#include "../tiku_kits_crypto_lock.h"
 #include <string.h>
 
 /*---------------------------------------------------------------------------*/
@@ -43,15 +44,19 @@
 /** Outer padding byte (RFC 2104). */
 #define HMAC_OPAD        0x5C
 
+/** Held across a call: the scratch buffers are static. */
+TIKU_KITS_CRYPTO_LOCK(hmac_lock);
+
 /*---------------------------------------------------------------------------*/
 /* PUBLIC API                                                                */
 /*---------------------------------------------------------------------------*/
 
-int tiku_kits_crypto_hmac_sha256(const uint8_t *key,
-                                  uint16_t key_len,
-                                  const uint8_t *data,
-                                  uint16_t data_len,
-                                  uint8_t *mac)
+/** @brief tiku_kits_crypto_hmac_sha256() with hmac_lock held. */
+static int hmac_sha256(const uint8_t *key,
+                        uint16_t key_len,
+                        const uint8_t *data,
+                        uint16_t data_len,
+                        uint8_t *mac)
 {
     static uint8_t key_pad[HMAC_BLOCK_SIZE];
     static uint8_t inner_digest[TIKU_KITS_CRYPTO_SHA256_DIGEST_SIZE];
@@ -122,4 +127,16 @@ int tiku_kits_crypto_hmac_sha256(const uint8_t *key,
     memset(inner_digest, 0, TIKU_KITS_CRYPTO_SHA256_DIGEST_SIZE);
 
     return TIKU_KITS_CRYPTO_OK;
+}
+
+int tiku_kits_crypto_hmac_sha256(const uint8_t *key, uint16_t key_len,
+                                 const uint8_t *data, uint16_t data_len,
+                                 uint8_t *mac)
+{
+    int rc;
+
+    TIKU_KITS_CRYPTO_HOLD(hmac_lock);
+    rc = hmac_sha256(key, key_len, data, data_len, mac);
+    TIKU_KITS_CRYPTO_RELEASE(hmac_lock);
+    return rc;
 }
