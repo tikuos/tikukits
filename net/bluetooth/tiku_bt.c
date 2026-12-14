@@ -373,7 +373,8 @@ typedef enum {
 #define BT_SCRATCH_CMD_SIZE   260U
 #define BT_ARENA_BYTES        (BT_SCRATCH_CMD_SIZE + 32U /* alignment slack */)
 
-#if !defined(PLATFORM_ESP32C6) && !defined(PLATFORM_ESP32S31) && !(TIKU_DRV_BLE_IPC_ENABLE + 0)
+#if !defined(PLATFORM_ESP32C6) && !defined(PLATFORM_ESP32S31) &&                                   \
+    !defined(TIKU_BOARD_ESP32_P4X_FUNCTION_EV_BOARD) && !(TIKU_DRV_BLE_IPC_ENABLE + 0)
 static uint8_t       bt_arena_buf[BT_ARENA_BYTES] __attribute__((aligned(4)));
 #endif
 static tiku_arena_t  bt_arena;
@@ -678,8 +679,7 @@ static int bt_any_connection(void)
  * Completed Packets.
  */
 
-static int  bt_rx_one(uint8_t wait_evt, uint16_t wait_op, uint8_t *out,
-                      uint16_t out_max, int *out_n);       /* fwd */
+static int bt_rx_one(void);
 static void bt_transport_wait(uint16_t ms);                /* fwd */
 
 /**
@@ -705,7 +705,7 @@ static int bt_acl_credit_wait(void)
     unsigned polls = 0U;
     while (bt_state.acl_num != 0U && bt_state.acl_inflight >= bt_state.acl_num) {
         if (polls++ >= 200U) return TIKU_BT_ERR_BUSY;
-        if (bt_rx_one(0U, 0U, (uint8_t *)0, 0U, (int *)0) <= 0)
+        if (bt_rx_one() <= 0)
             bt_transport_wait(5U);
     }
     return TIKU_DRV_OK;
@@ -1586,10 +1586,18 @@ static void bt_att_handle_find_info(uint8_t conn_idx,
  * @param pdu       ATT PDU bytes
  * @param len       Length of @p pdu in bytes
  */
+static tiku_bt_client_receiver_t client_receiver;
+
 static void bt_handle_att(uint8_t conn_idx, const uint8_t *pdu,
                           uint16_t len)
 {
     if (len < 1U) return;
+    if (client_receiver &&
+        (pdu[0] == 0x01 || pdu[0] == 0x05 || pdu[0] == 0x07 || pdu[0] == 0x09 || pdu[0] == 0x0b ||
+         pdu[0] == 0x0d || pdu[0] == 0x11 || pdu[0] == 0x13 || pdu[0] == 0x1b)) {
+        client_receiver(bt_state.conns[conn_idx].info.handle, pdu, len);
+        return;
+    }
     switch (pdu[0]) {
     case ATT_OP_EXCHANGE_MTU_REQ:
         bt_att_handle_mtu(conn_idx, pdu, len);
@@ -1902,20 +1910,16 @@ static void bt_transport_wait(uint16_t ms)
     }
 }
 
-/*
- * Command replies a nested waiter takes while an outer one still waits: the
- * inner loop keeps them here and the outer one finds its own.  Kept only
- * while a waiter waits; a waiter drops stale entries for its opcode before
- * it sends.
- */
-#define BT_STASH_N            2U
-#define BT_STASH_LEN          64U
-static struct {
-    uint8_t len;                 /* 0: free */
-    uint8_t pkt[BT_STASH_LEN];
-} bt_stash[BT_STASH_N];
-static uint8_t bt_stash_next;    /* the slot the next put fills */
-static uint8_t bt_waiting;       /* command waits in flight */
+/* A command's caller owns its reply buffer until the wait returns. */
+typedef struct bt_cmd_wait {
+    struct bt_cmd_wait *previous;
+    uint8_t *out;
+    uint16_t capacity, opcode;
+    uint8_t event, done;
+    int length;
+} bt_cmd_wait_t;
+
+static bt_cmd_wait_t *bt_waiting;
 
 /** @brief 1 when @p pkt is the @p evt reply (Complete or Status) to @p op. */
 static int bt_reply_is(const uint8_t *pkt, int n, uint8_t evt, uint16_t op)
@@ -1928,79 +1932,30 @@ static int bt_reply_is(const uint8_t *pkt, int n, uint8_t evt, uint16_t op)
            && pkt[at + 1] == (uint8_t)((op >> 8) & 0xFFU);
 }
 
-/** @brief Forget stashed @p evt replies to @p op. */
-static void bt_stash_drop(uint8_t evt, uint16_t op)
-{
-    uint8_t i;
-    for (i = 0U; i < BT_STASH_N; ++i) {
-        if (bt_reply_is(bt_stash[i].pkt, bt_stash[i].len, evt, op)) {
-            bt_stash[i].len = 0U;
-        }
-    }
-}
-
 /**
- * @brief Take a stashed @p evt reply to @p op into @p out (cut to
- *        @p out_max). @return 1 when one was there
+ * @brief Dispatch one controller packet and deliver a command reply directly
+ *        to the caller waiting for its event and opcode.
+ * @return 1 for a consumed packet, 0 for no packet, or a transport error.
  */
-static int bt_stash_take(uint8_t evt, uint16_t op, uint8_t *out,
-                         uint16_t out_max, int *out_n)
-{
-    uint8_t i;
-    for (i = 0U; i < BT_STASH_N; ++i) {
-        if (bt_reply_is(bt_stash[i].pkt, bt_stash[i].len, evt, op)) {
-            uint8_t k;
-            uint8_t n = bt_stash[i].len;
-            if (n > out_max) n = (uint8_t)out_max;
-            for (k = 0U; k < n; ++k) out[k] = bt_stash[i].pkt[k];
-            *out_n = n;
-            bt_stash[i].len = 0U;
-            return 1;
-        }
-    }
-    return 0;
-}
-
-/**
- * @brief Take one packet from the controller and hand it on.
- *
- * Events go to bt_handle_hci_event() and ACL packets to bt_handle_acl_pkt(),
- * except @p wait_op's reply, a Command Complete or Command Status as
- * @p wait_evt says, which is copied to @p out (cut to @p out_max).  The
- * packet is read into the buffer of this nesting depth.
- *
- * @return 2 when @p wait_op's reply was copied, 1 when a packet was handled,
- *         0 when none was pending or the nesting is too deep, <0 on a
- *         transport error
- */
-static int bt_rx_one(uint8_t wait_evt, uint16_t wait_op, uint8_t *out,
-                     uint16_t out_max, int *out_n)
+static int bt_rx_one(void)
 {
     uint8_t *pkt;
-    int      n;
+    int n;
 
     if (bt_rx_depth >= BT_RX_DEPTH) return 0;
     pkt = bt_rx_buf[bt_rx_depth];
     n = tiku_bt_recv(pkt, (uint16_t)BT_PKT_MAX);
     if (n <= 0) return n;
-    if (wait_op != 0U && bt_reply_is(pkt, n, wait_evt, wait_op)) {
-        int i;
-        if (n > (int)out_max) n = (int)out_max;
-        for (i = 0; i < n; ++i) out[i] = pkt[i];
-        *out_n = n;
-        return 2;
-    }
-    /* Another command's reply while a wait is in flight is an outer
-     * waiter's: keep it (no handler wants a reply). */
-    if (bt_waiting != 0U && n >= 6 && pkt[0] == HCI_PKT_TYPE_EVENT
-        && (pkt[1] == HCI_EVT_COMMAND_COMPLETE
-            || pkt[1] == HCI_EVT_COMMAND_STATUS)) {
-        uint8_t k;
-        uint8_t keep = (uint8_t)((n > (int)BT_STASH_LEN) ? (int)BT_STASH_LEN
-                                                         : n);
-        for (k = 0U; k < keep; ++k) bt_stash[bt_stash_next].pkt[k] = pkt[k];
-        bt_stash[bt_stash_next].len = keep;
-        bt_stash_next = (uint8_t)((bt_stash_next + 1U) % BT_STASH_N);
+    if (bt_waiting && n >= 6 && pkt[0] == HCI_PKT_TYPE_EVENT
+        && (pkt[1] == HCI_EVT_COMMAND_COMPLETE || pkt[1] == HCI_EVT_COMMAND_STATUS)) {
+        for (bt_cmd_wait_t *w = bt_waiting; w != NULL; w = w->previous) {
+            if (!w->done && bt_reply_is(pkt, n, w->event, w->opcode)) {
+                w->length = n > (int)w->capacity ? (int)w->capacity : n;
+                memcpy(w->out, pkt, (size_t)w->length);
+                w->done = 1U;
+                break;
+            }
+        }
         return 1;
     }
     bt_rx_depth++;
@@ -2016,127 +1971,72 @@ static int bt_rx_one(uint8_t wait_evt, uint16_t wait_op, uint8_t *out,
     return 1;
 }
 
-/*
- * Builds the 4-byte HCI command packet (1 byte type + 3 byte header
- * + plen bytes of params), sends it through tiku_bt_send, then
- * polls tiku_bt_recv up to ~1 s waiting for a Command Complete
- * (event 0x0E) carrying the same opcode. Used by the phase-6.D
- * bring-up queries to fetch chip identity.
- */
+/** @brief Pump controller traffic until the command receives its reply or times out. */
+static int bt_await_reply(bt_cmd_wait_t *w)
+{
+    unsigned polls = 0U, others = 0U;
+    while (!w->done && polls < 200U && others < 256U) {
+        if (bt_rx_one() > 0) {
+            ++others;
+        } else {
+            bt_transport_wait(5U);
+            ++polls;
+        }
+    }
+    return w->done ? TIKU_DRV_OK : TIKU_DRV_ERR_TIMEOUT;
+}
 
 /**
- * @brief Issue an HCI command and poll for its Command Complete event
- *
- * @param opcode    16-bit HCI opcode (OGF << 10 | OCF)
- * @param params    Parameter bytes (may be NULL when plen=0)
- * @param plen      Parameter byte count
- * @param out_evt   Destination for the full HCI event packet
- * (type byte first, matching tiku_bt_recv)
- * @param out_max   Capacity of @p out_evt
- * @param out_n     Set to the number of bytes written to @p out_evt
- * (always populated on success)
- * @return TIKU_DRV_OK on a matching Command Complete event, otherwise
- * a transport error or TIKU_DRV_ERR_TIMEOUT.
+ * @brief Send a command and wait for its Complete or Status event. A receive
+ *        callback requesting the same event and opcode drains the earlier
+ *        reply before submitting its command.
  */
+static int bt_hci_cmd_wait(uint8_t event, uint16_t opcode, const uint8_t *params,
+                           uint8_t plen, uint8_t *out, uint16_t capacity, int *out_n)
+{
+    bt_cmd_wait_t current = { .previous = bt_waiting, .out = out, .capacity = capacity,
+                              .opcode = opcode, .event = event };
+    int rc;
+
+    *out_n = 0;
+    if (plen > 252U) return TIKU_DRV_ERR_INVALID;
+    for (bt_cmd_wait_t *w = bt_waiting; w != NULL; w = w->previous) {
+        if (!w->done && w->opcode == opcode && w->event == event) {
+            rc = bt_await_reply(w);
+            if (rc != TIKU_DRV_OK) return rc;
+        }
+    }
+    bt_scratch_cmd[0] = HCI_PKT_TYPE_CMD;
+    bt_scratch_cmd[1] = (uint8_t)opcode;
+    bt_scratch_cmd[2] = (uint8_t)(opcode >> 8);
+    bt_scratch_cmd[3] = plen;
+    if (plen) memcpy(bt_scratch_cmd + 4, params, plen);
+    bt_waiting = &current;
+    rc = tiku_bt_send(bt_scratch_cmd, (uint16_t)(4U + plen));
+    if (rc == TIKU_DRV_OK) rc = bt_await_reply(&current);
+    bt_waiting = current.previous;
+    *out_n = current.length;
+    return rc;
+}
+
+/** @brief Issue an HCI command and copy its Command Complete event to @p out_evt. */
 static int bt_hci_cmd_response(uint16_t opcode, const uint8_t *params,
                                uint8_t plen, uint8_t *out_evt,
                                uint16_t out_max, int *out_n)
 {
-    unsigned int polls;
-    unsigned int others = 0U;
-    int          tx_rc;
-
-    *out_n = 0;
-    if (plen > 252U) return TIKU_DRV_ERR_INVALID;
-    bt_scratch_cmd[0] = 0x01U;                     /* HCI cmd type */
-    bt_scratch_cmd[1] = (uint8_t)(opcode & 0xFFU);
-    bt_scratch_cmd[2] = (uint8_t)((opcode >> 8) & 0xFFU);
-    bt_scratch_cmd[3] = plen;
-    if (plen > 0U) {
-        uint8_t i;
-        for (i = 0U; i < plen; ++i) bt_scratch_cmd[4U + i] = params[i];
-    }
-    bt_stash_drop(HCI_EVT_COMMAND_COMPLETE, opcode);
-    tx_rc = tiku_bt_send(bt_scratch_cmd, (uint16_t)(4U + plen));
-    if (tx_rc != TIKU_DRV_OK) return tx_rc;
-
-    /* ~1 s budget: 200 waits x 5 ms. Long enough for slow commands
-     * like Reset; short enough that a missed event surfaces fast.
-     * Other packets arriving meanwhile (adverts, an LE Connection
-     * Complete, ACL) go to their handlers without spending the
-     * budget, up to a bound that keeps a busy room from holding the
-     * caller here.  A handler that waits on a command of its own
-     * stashes this reply if it comes then. */
-    bt_waiting++;
-    for (polls = 0U; polls < 200U && others < 256U; ) {
-        int r = bt_rx_one(HCI_EVT_COMMAND_COMPLETE, opcode, out_evt,
-                          out_max, out_n);
-        if (r == 2 || bt_stash_take(HCI_EVT_COMMAND_COMPLETE, opcode,
-                                    out_evt, out_max, out_n)) {
-            bt_waiting--;
-            return TIKU_DRV_OK;
-        }
-        if (r > 0) {
-            ++others;
-            continue;
-        }
-        bt_transport_wait(5U);
-        ++polls;
-    }
-    bt_waiting--;
-    *out_n = 0;
-    return TIKU_DRV_ERR_TIMEOUT;
+    return bt_hci_cmd_wait(HCI_EVT_COMMAND_COMPLETE, opcode, params, plen,
+                           out_evt, out_max, out_n);
 }
 
-/**
- * @brief Issue an HCI command answered by Command Status (it reports its
- *        result later, in an event of its own) and wait ~1 s for that.
- *
- * @param status  Receives the Command Status status (0: started)
- * @return TIKU_DRV_OK when the Command Status came, else a transport error
- *         or TIKU_DRV_ERR_TIMEOUT
- */
+/** @brief Issue an HCI command and return the status from its Command Status event. */
 static int bt_hci_cmd_status(uint16_t opcode, const uint8_t *params,
                              uint8_t plen, uint8_t *status)
 {
-    unsigned int polls;
-    unsigned int others = 0U;
-    uint8_t      evt[8];
-    int          n = 0;
-    int          tx_rc;
-
-    *status = 0xFFU;
-    if (plen > 252U) return TIKU_DRV_ERR_INVALID;
-    bt_scratch_cmd[0] = 0x01U;
-    bt_scratch_cmd[1] = (uint8_t)(opcode & 0xFFU);
-    bt_scratch_cmd[2] = (uint8_t)((opcode >> 8) & 0xFFU);
-    bt_scratch_cmd[3] = plen;
-    if (plen > 0U) {
-        uint8_t i;
-        for (i = 0U; i < plen; ++i) bt_scratch_cmd[4U + i] = params[i];
-    }
-    bt_stash_drop(HCI_EVT_COMMAND_STATUS, opcode);
-    tx_rc = tiku_bt_send(bt_scratch_cmd, (uint16_t)(4U + plen));
-    if (tx_rc != TIKU_DRV_OK) return tx_rc;
-    bt_waiting++;
-    for (polls = 0U; polls < 200U && others < 256U; ) {
-        int r = bt_rx_one(HCI_EVT_COMMAND_STATUS, opcode, evt, sizeof evt,
-                          &n);
-        if (r == 2 || bt_stash_take(HCI_EVT_COMMAND_STATUS, opcode, evt,
-                                    sizeof evt, &n)) {
-            bt_waiting--;
-            *status = evt[3];
-            return TIKU_DRV_OK;
-        }
-        if (r > 0) {
-            ++others;
-            continue;
-        }
-        bt_transport_wait(5U);
-        ++polls;
-    }
-    bt_waiting--;
-    return TIKU_DRV_ERR_TIMEOUT;
+    uint8_t evt[8];
+    int n;
+    int rc = bt_hci_cmd_wait(HCI_EVT_COMMAND_STATUS, opcode, params, plen, evt, sizeof evt, &n);
+    *status = rc == TIKU_DRV_OK ? evt[3] : 0xFFU;
+    return rc;
 }
 
 /**
@@ -5266,6 +5166,26 @@ static int bt_scan_find(const uint8_t addr[6], uint8_t addr_type,
  * @param sid        Advertising SID, or 255 when absent
  * @param ext        One for extended advertising PDUs
  */
+static int bt_advertises_hid(const uint8_t *ad, unsigned len)
+{
+    for (unsigned at = 0; at < len;) {
+        unsigned size = ad[at++];
+        if (!size || size > len - at)
+            break;
+        unsigned type = ad[at];
+        if (type == 0x19 && size == 3 && ((ad[at + 1] | (unsigned)ad[at + 2] << 8) >> 6) == 15)
+            return 1;
+        if (type == 2 || type == 3 || type == 0x16) {
+            unsigned end = type == 0x16 && size >= 3 ? 3 : size;
+            for (unsigned j = 1; j + 1 < end; j += 2)
+                if (ad[at + j] == 0x12 && ad[at + j + 1] == 0x18)
+                    return 1;
+        }
+        at += size;
+    }
+    return 0;
+}
+
 static void bt_scan_cache_add(uint8_t evt_type, uint8_t addr_type,
                               const uint8_t addr_le[6],
                               const uint8_t *ad, uint8_t ad_len,
@@ -5306,6 +5226,7 @@ static void bt_scan_cache_add(uint8_t evt_type, uint8_t addr_type,
         for (k = 0; k < 6; ++k) e->addr[k] = addr_msb[k];
         e->addr_type = addr_type;
         e->name_len  = 0U;
+        e->hid = 0;
     } else {
         e = &bt_state.scan[idx];
     }
@@ -5321,6 +5242,7 @@ static void bt_scan_cache_add(uint8_t evt_type, uint8_t addr_type,
     (void)sid;
     (void)ext;
 #endif
+    e->hid |= bt_advertises_hid(ad, ad_len);
     e->evt_type = evt_type;
     e->rssi_dbm = rssi;
     if (n > 0U) {                              /* never erase a known name */
@@ -6050,7 +5972,7 @@ int tiku_bt_init(void)
      * memory budget rather than the buffer being an invisible
      * static .bss array (paired with the transport's id=0xB2 arena). */
     if (bt_scratch_cmd == (uint8_t *)0) {
-#if defined(PLATFORM_ESP32S31)
+#if defined(PLATFORM_ESP32S31) || defined(TIKU_BOARD_ESP32_P4X_FUNCTION_EV_BOARD)
         tiku_mem_request_t request = TIKU_MEM_REQUEST_DEFAULT;
         request.allocation_class = TIKU_MEM_FIXED;
         tiku_mem_err_t err = tiku_mem_workspace_open(&bt_arena,
@@ -7082,6 +7004,22 @@ static int bt_connect_begin(const uint8_t peer_addr[6],
     return rc;
 }
 
+int tiku_bt_cancel_connect(void)
+{
+    uint8_t event[12];
+    int n = 0;
+    if (!bt_state.connecting)
+        return TIKU_DRV_OK;
+    int rc = bt_hci_cmd_response(0x200e, NULL, 0, event, sizeof event, &n);
+    if (rc || n < 7 || event[6])
+        return TIKU_DRV_ERR_NOT_PRESENT;
+    bt_state.connecting = 0;
+#if (TIKU_BT_CONNECT_RETRY + 0)
+    bt_state.conn_retries = 0;
+#endif
+    return TIKU_DRV_OK;
+}
+
 int tiku_bt_connect_to(const uint8_t peer_addr[6], uint8_t peer_addr_type)
 {
 #if (TIKU_BT_EXTENDED + 0)
@@ -7111,6 +7049,34 @@ int tiku_bt_connect_phy(const uint8_t peer_addr[6], uint8_t peer_addr_type,
     return bt_connect_begin(peer_addr, peer_addr_type);
 }
 #endif
+
+void tiku_bt_client_receiver(tiku_bt_client_receiver_t receiver)
+{
+    client_receiver = receiver;
+}
+
+int tiku_bt_client_request(uint16_t connection, const uint8_t *pdu, uint16_t length)
+{
+    int idx = bt_conn_find(connection);
+    if (!bt_state.ready || idx < 0 || !pdu || !length || length > bt_state.conns[idx].info.att_mtu)
+        return TIKU_DRV_ERR_INVALID;
+    return bt_send_acl(connection, L2CAP_CID_ATT, pdu, length);
+}
+
+int tiku_bt_secure_link(uint16_t connection)
+{
+    int idx = bt_conn_find(connection);
+    if (idx < 0 || bt_state.conns[idx].info.role)
+        return TIKU_DRV_ERR_INVALID;
+    bt_smp_init_secure((uint8_t)idx);
+    return TIKU_DRV_OK;
+}
+
+int tiku_bt_link_encrypted(uint16_t connection)
+{
+    int idx = bt_conn_find(connection);
+    return idx >= 0 && bt_state.smp[idx].state == SMP_ENCRYPTED;
+}
 
 int tiku_bt_client_read(uint16_t conn_handle, uint16_t attr_handle)
 {
@@ -7307,7 +7273,7 @@ int tiku_bt_notify_char(const tiku_bt_char_t *c, const uint8_t *value,
          * and let the caller retry. */
         if (bt_state.acl_num != 0U
             && bt_state.acl_inflight >= bt_state.acl_num) {
-            (void)bt_rx_one(0U, 0U, (uint8_t *)0, 0U, (int *)0);
+            (void)bt_rx_one();
             if (bt_state.acl_inflight >= bt_state.acl_num) {
                 return TIKU_BT_ERR_BUSY;
             }
@@ -7654,13 +7620,13 @@ void tiku_bt_poll(void)
     {
         uint8_t i;
         for (i = 0U; i < 8U; ++i) {
-            if (bt_rx_one(0U, 0U, (uint8_t *)0, 0U, (int *)0) <= 0) break;
+            if (bt_rx_one() <= 0) break;
         }
     }
 #if (TIKU_BT_LINK_UPDATE + 0)
     /* A new link's upgrades go out from here, outside any event handler
      * and any command's wait. */
-    if (bt_rx_depth == 0U && bt_waiting == 0U) {
+    if (bt_rx_depth == 0U && !bt_waiting) {
         uint8_t i;
         for (i = 0U; i < TIKU_BT_CONN_MAX; ++i) {
             if (bt_state.conns[i].in_use && bt_state.conns[i].upd_due) {
@@ -7809,6 +7775,11 @@ static int bt_bond_lookup(uint8_t addr_type, const uint8_t addr[6])
     }
 #endif
     return -1;
+}
+
+int tiku_bt_peer_bond(uint8_t type, const uint8_t address[6])
+{
+    return address ? bt_bond_lookup(type, address) : -1;
 }
 
 /**
