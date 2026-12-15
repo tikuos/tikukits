@@ -209,7 +209,9 @@ typedef enum {
     TIKU_KITS_NET_DHCP_STATE_DISCOVER_SENT,  /**< DISCOVER sent, awaiting OFFER */
     TIKU_KITS_NET_DHCP_STATE_REQUESTING,     /**< REQUEST sent, awaiting ACK */
     TIKU_KITS_NET_DHCP_STATE_BOUND,          /**< IP assigned, lease active */
-    TIKU_KITS_NET_DHCP_STATE_ERROR           /**< DHCP failed */
+    TIKU_KITS_NET_DHCP_STATE_ERROR,          /**< DHCP failed */
+    TIKU_KITS_NET_DHCP_STATE_RENEWING,       /**< Unicast T1 renew in flight */
+    TIKU_KITS_NET_DHCP_STATE_REBINDING       /**< Broadcast T2 rebind in flight */
 } tiku_kits_net_dhcp_state_t;
 
 /**
@@ -316,6 +318,28 @@ const tiku_kits_net_dhcp_lease_t *tiku_kits_net_dhcp_get_lease(void);
 /*---------------------------------------------------------------------------*/
 /* RELEASE                                                                   */
 /*---------------------------------------------------------------------------*/
+
+/**
+ * @brief Start a unicast DHCP renewal (RFC 2131 T1) for the bound lease.
+ *
+ * Valid when BOUND.  Keeps the active IPv4 address while requesting an
+ * extension from lease.server.
+ *
+ * @return TIKU_KITS_NET_OK on success, TIKU_KITS_NET_ERR_PARAM if not BOUND
+ *         or server unknown, TIKU_KITS_NET_ERR_NOLINK if no link is active
+ */
+int8_t tiku_kits_net_dhcp_renew(void);
+
+/**
+ * @brief Start a broadcast DHCP rebind (RFC 2131 T2) for the bound lease.
+ *
+ * Valid when BOUND or RENEWING.  Keeps the active IPv4 address while
+ * broadcasting a renewal REQUEST to any DHCP server.
+ *
+ * @return TIKU_KITS_NET_OK on success, TIKU_KITS_NET_ERR_PARAM if no lease
+ *         is active, TIKU_KITS_NET_ERR_NOLINK if no link is active
+ */
+int8_t tiku_kits_net_dhcp_rebind(void);
 
 /**
  * @brief Release the DHCP lease and return to IDLE.

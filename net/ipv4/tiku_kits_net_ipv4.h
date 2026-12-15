@@ -268,6 +268,53 @@ const uint8_t *tiku_kits_net_ipv4_get_addr(void);
  */
 void tiku_kits_net_ipv4_set_addr(const uint8_t *addr);
 
+/**
+ * @brief Get a pointer to the effective 4-byte subnet mask.
+ *
+ * All zeros when no mask is configured (the link adapter then falls back
+ * to any bound DHCP lease or assumes on-subnet).
+ *
+ * @return Pointer to 4-byte mask in network order (static storage)
+ */
+const uint8_t *tiku_kits_net_ipv4_get_netmask(void);
+
+/**
+ * @brief Update the effective 4-byte subnet mask.  NULL is a no-op.
+ */
+void tiku_kits_net_ipv4_set_netmask(const uint8_t *mask);
+
+/**
+ * @brief Get a pointer to the effective 4-byte default gateway.
+ *
+ * All zeros when no gateway is configured.
+ *
+ * @return Pointer to 4-byte gateway in network order (static storage)
+ */
+const uint8_t *tiku_kits_net_ipv4_get_gateway(void);
+
+/**
+ * @brief Update the effective 4-byte default gateway.  NULL is a no-op.
+ */
+void tiku_kits_net_ipv4_set_gateway(const uint8_t *gateway);
+
+/**
+ * @brief Return 1 if @p mask is a non-zero contiguous IPv4 prefix mask
+ *        (/1 through /32), 0 otherwise.
+ */
+uint8_t tiku_kits_net_ipv4_mask_valid(const uint8_t mask[4]);
+
+/**
+ * @brief Return 1 if @p a and @p b lie in the same subnet under @p mask.
+ */
+uint8_t tiku_kits_net_ipv4_same_subnet(const uint8_t a[4],
+                                       const uint8_t b[4],
+                                       const uint8_t mask[4]);
+
+/**
+ * @brief Return 1 once the net process has completed one-time initialization.
+ */
+uint8_t tiku_kits_net_ipv4_is_ready(void);
+
 /*
  * Returns 1 if net_buf_len == 0, meaning no partially-decoded SLIP
  * frame is in the buffer.  Used by DHCP to avoid retransmitting

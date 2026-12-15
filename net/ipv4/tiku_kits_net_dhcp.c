@@ -105,7 +105,8 @@ write_be32(uint8_t *p, uint32_t val)
  * @return The DHCP message type (1-7), or 0 if not found.
  */
 static uint8_t
-parse_options(const uint8_t *opts, uint16_t opts_len)
+parse_options(const uint8_t *opts, uint16_t opts_len,
+              tiku_kits_net_dhcp_lease_t *dst)
 {
     uint16_t i = 0;
     uint8_t  msg_type = 0;
@@ -143,13 +144,13 @@ parse_options(const uint8_t *opts, uint16_t opts_len)
 
         case TIKU_KITS_NET_DHCP_OPT_SUBNET:
             if (len >= 4) {
-                memcpy(lease.mask, &opts[i + 2], 4);
+                memcpy(dst->mask, &opts[i + 2], 4);
             }
             break;
 
         case TIKU_KITS_NET_DHCP_OPT_ROUTER:
             if (len >= 4) {
-                memcpy(lease.gateway, &opts[i + 2], 4);
+                memcpy(dst->gateway, &opts[i + 2], 4);
             }
             break;
 
@@ -160,19 +161,19 @@ parse_options(const uint8_t *opts, uint16_t opts_len)
                  * resolvers, so the lease-provided one is preferred
                  * over the 8.8.8.8 fallback at query time (see
                  * tiku_kits_net_dns_default_server). */
-                memcpy(lease.dns, &opts[i + 2], 4);
+                memcpy(dst->dns, &opts[i + 2], 4);
             }
             break;
 
         case TIKU_KITS_NET_DHCP_OPT_SERVER_ID:
             if (len >= 4) {
-                memcpy(lease.server, &opts[i + 2], 4);
+                memcpy(dst->server, &opts[i + 2], 4);
             }
             break;
 
         case TIKU_KITS_NET_DHCP_OPT_LEASE_TIME:
             if (len >= 4) {
-                lease.lease_sec = read_be32(&opts[i + 2]);
+                dst->lease_sec = read_be32(&opts[i + 2]);
             }
             break;
 
@@ -253,27 +254,42 @@ dhcp_recv_cb(const uint8_t *src_addr, uint16_t src_port,
         return;
     }
 
-    /* Extract YIADDR (the IP the server is offering/assigning) */
-    memcpy(lease.ip, &payload[TIKU_KITS_NET_DHCP_OFF_YIADDR], 4);
+    /* Parse into a scratch copy so stray or rejected replies cannot
+     * overwrite an active lease during renewal or rebinding. */
+    {
+        tiku_kits_net_dhcp_lease_t cand = lease;
 
-    /* Parse options */
-    msg_type = parse_options(
-        &payload[opts_off],
-        payload_len - opts_off);
+        memcpy(cand.ip, &payload[TIKU_KITS_NET_DHCP_OFF_YIADDR], 4);
+        msg_type = parse_options(
+            &payload[opts_off],
+            payload_len - opts_off, &cand);
 
-    switch (msg_type) {
-    case TIKU_KITS_NET_DHCP_MSG_OFFER:
-        pending_evt = TIKU_KITS_NET_DHCP_EVT_OFFER;
-        break;
-    case TIKU_KITS_NET_DHCP_MSG_ACK:
-        pending_evt = TIKU_KITS_NET_DHCP_EVT_ACK;
-        break;
-    case TIKU_KITS_NET_DHCP_MSG_NAK:
-        pending_evt = TIKU_KITS_NET_DHCP_EVT_NAK;
-        break;
-    default:
-        /* Ignore other message types */
-        break;
+        switch (msg_type) {
+        case TIKU_KITS_NET_DHCP_MSG_OFFER:
+            if (dhcp_state == TIKU_KITS_NET_DHCP_STATE_DISCOVER_SENT) {
+                lease = cand;
+                pending_evt = TIKU_KITS_NET_DHCP_EVT_OFFER;
+            }
+            break;
+        case TIKU_KITS_NET_DHCP_MSG_ACK:
+            if (dhcp_state == TIKU_KITS_NET_DHCP_STATE_REQUESTING ||
+                dhcp_state == TIKU_KITS_NET_DHCP_STATE_RENEWING ||
+                dhcp_state == TIKU_KITS_NET_DHCP_STATE_REBINDING) {
+                lease = cand;
+                pending_evt = TIKU_KITS_NET_DHCP_EVT_ACK;
+            }
+            break;
+        case TIKU_KITS_NET_DHCP_MSG_NAK:
+            if (dhcp_state == TIKU_KITS_NET_DHCP_STATE_REQUESTING ||
+                dhcp_state == TIKU_KITS_NET_DHCP_STATE_RENEWING ||
+                dhcp_state == TIKU_KITS_NET_DHCP_STATE_REBINDING) {
+                pending_evt = TIKU_KITS_NET_DHCP_EVT_NAK;
+            }
+            break;
+        default:
+            /* Ignore other message types */
+            break;
+        }
     }
 }
 
@@ -281,21 +297,21 @@ dhcp_recv_cb(const uint8_t *src_addr, uint16_t src_port,
 /* PACKET BUILDER                                                            */
 /*---------------------------------------------------------------------------*/
 
-/*
- * Constructs the full IPv4 + UDP + DHCP packet in the shared buffer:
- * - IPv4: src=0.0.0.0, dst=255.255.255.255, proto=UDP
- * - UDP:  sport=68, dport=67, checksum=0 (optional per RFC 768)
- * - DHCP: fixed header + magic cookie + options
- */
+enum {
+    DHCP_TX_BROADCAST_ZERO = 0,
+    DHCP_TX_RENEW          = 1,
+    DHCP_TX_REBIND         = 2
+};
 
 /**
  * @brief Build and send a DHCP packet directly in net_buf.
  *
  * @param msg_type  DHCP message type (DISCOVER, REQUEST, RELEASE)
+ * @param tx_mode   DHCP_TX_BROADCAST_ZERO, DHCP_TX_RENEW, or DHCP_TX_REBIND
  * @return TIKU_KITS_NET_OK on success, negative on error.
  */
 static int8_t
-dhcp_send(uint8_t msg_type)
+dhcp_send_ex(uint8_t msg_type, uint8_t tx_mode)
 {
     uint8_t *buf;
     uint16_t buf_size;
@@ -326,13 +342,18 @@ dhcp_send(uint8_t msg_type)
     /* Transaction ID */
     write_be32(&dhcp[TIKU_KITS_NET_DHCP_OFF_XID], xid);
 
-    /* Broadcast flag -- ensures server replies to 255.255.255.255 */
-    dhcp[TIKU_KITS_NET_DHCP_OFF_FLAGS]     =
-        (uint8_t)(TIKU_KITS_NET_DHCP_FLAG_BROADCAST >> 8);
-    dhcp[TIKU_KITS_NET_DHCP_OFF_FLAGS + 1] =
-        (uint8_t)(TIKU_KITS_NET_DHCP_FLAG_BROADCAST & 0xFF);
+    /* Broadcast flag for discovery, selecting request, and rebind; unicast
+     * renewals leave flags clear so the server replies directly to ciaddr. */
+    if (tx_mode != DHCP_TX_RENEW) {
+        dhcp[TIKU_KITS_NET_DHCP_OFF_FLAGS]     =
+            (uint8_t)(TIKU_KITS_NET_DHCP_FLAG_BROADCAST >> 8);
+        dhcp[TIKU_KITS_NET_DHCP_OFF_FLAGS + 1] =
+            (uint8_t)(TIKU_KITS_NET_DHCP_FLAG_BROADCAST & 0xFF);
+    }
 
-    /* For REQUEST, ciaddr stays 0 (the IP is not owned yet) */
+    if (tx_mode == DHCP_TX_RENEW || tx_mode == DHCP_TX_REBIND) {
+        memcpy(&dhcp[TIKU_KITS_NET_DHCP_OFF_CIADDR], lease.ip, 4);
+    }
 
     /* Client hardware address (6 bytes, rest zeroed by memset) */
     memcpy(&dhcp[TIKU_KITS_NET_DHCP_OFF_CHADDR], hw_addr, 6);
@@ -352,16 +373,19 @@ dhcp_send(uint8_t msg_type)
     opts[opt_pos++] = 1;
     opts[opt_pos++] = msg_type;
 
-    if (msg_type == TIKU_KITS_NET_DHCP_MSG_DISCOVER) {
+    if (msg_type == TIKU_KITS_NET_DHCP_MSG_DISCOVER ||
+        tx_mode == DHCP_TX_RENEW || tx_mode == DHCP_TX_REBIND) {
         /* Option 55: Parameter Request List */
         opts[opt_pos++] = TIKU_KITS_NET_DHCP_OPT_PARAM_LIST;
-        opts[opt_pos++] = 3;  /* requesting 3 options */
+        opts[opt_pos++] = 4;
         opts[opt_pos++] = TIKU_KITS_NET_DHCP_OPT_SUBNET;
         opts[opt_pos++] = TIKU_KITS_NET_DHCP_OPT_ROUTER;
+        opts[opt_pos++] = TIKU_KITS_NET_DHCP_OPT_DNS;
         opts[opt_pos++] = TIKU_KITS_NET_DHCP_OPT_LEASE_TIME;
     }
 
-    if (msg_type == TIKU_KITS_NET_DHCP_MSG_REQUEST) {
+    if (msg_type == TIKU_KITS_NET_DHCP_MSG_REQUEST &&
+        tx_mode == DHCP_TX_BROADCAST_ZERO) {
         /* Option 50: Requested IP Address */
         opts[opt_pos++] = TIKU_KITS_NET_DHCP_OPT_REQUESTED_IP;
         opts[opt_pos++] = 4;
@@ -410,11 +434,17 @@ dhcp_send(uint8_t msg_type)
     buf[9]  = TIKU_KITS_NET_IPV4_PROTO_UDP;  /* protocol = UDP */
     buf[10] = 0x00; buf[11] = 0x00;          /* checksum (ipv4_output fills) */
 
-    /* Source IP: 0.0.0.0 (no address yet) */
-    buf[12] = 0; buf[13] = 0; buf[14] = 0; buf[15] = 0;
+    if (tx_mode == DHCP_TX_RENEW || tx_mode == DHCP_TX_REBIND) {
+        memcpy(&buf[12], lease.ip, 4);
+    } else {
+        buf[12] = 0; buf[13] = 0; buf[14] = 0; buf[15] = 0;
+    }
 
-    /* Destination IP: 255.255.255.255 (broadcast) */
-    buf[16] = 255; buf[17] = 255; buf[18] = 255; buf[19] = 255;
+    if (tx_mode == DHCP_TX_RENEW) {
+        memcpy(&buf[16], lease.server, 4);
+    } else {
+        buf[16] = 255; buf[17] = 255; buf[18] = 255; buf[19] = 255;
+    }
 
     /* --- Build UDP header (8 bytes) --- */
     {
@@ -428,12 +458,18 @@ dhcp_send(uint8_t msg_type)
         /* UDP length */
         udp[4] = (uint8_t)(udp_len >> 8);
         udp[5] = (uint8_t)(udp_len & 0xFF);
-        /* Checksum = 0 (optional per RFC 768 for broadcast) */
+        /* Checksum = 0 (optional per RFC 768 for IPv4) */
         udp[6] = 0; udp[7] = 0;
     }
 
     /* Transmit via ipv4_output (recomputes IPv4 header checksum) */
     return tiku_kits_net_ipv4_output(buf, total_len);
+}
+
+static int8_t
+dhcp_send(uint8_t msg_type)
+{
+    return dhcp_send_ex(msg_type, DHCP_TX_BROADCAST_ZERO);
 }
 
 /*---------------------------------------------------------------------------*/
@@ -493,7 +529,9 @@ tiku_kits_net_dhcp_start(const uint8_t *client_hw)
     int8_t rc;
 
     if (dhcp_state == TIKU_KITS_NET_DHCP_STATE_DISCOVER_SENT ||
-        dhcp_state == TIKU_KITS_NET_DHCP_STATE_REQUESTING) {
+        dhcp_state == TIKU_KITS_NET_DHCP_STATE_REQUESTING ||
+        dhcp_state == TIKU_KITS_NET_DHCP_STATE_RENEWING ||
+        dhcp_state == TIKU_KITS_NET_DHCP_STATE_REBINDING) {
         return TIKU_KITS_NET_ERR_PARAM;
     }
 
@@ -585,8 +623,15 @@ tiku_kits_net_dhcp_poll(void)
         retries++;
         if (retries >= TIKU_KITS_NET_DHCP_MAX_RETRIES) {
             tiku_kits_net_udp_unbind(TIKU_KITS_NET_DHCP_CLIENT_PORT);
-            tiku_kits_net_ipv4_set_addr(saved_ip);
-            dhcp_state = TIKU_KITS_NET_DHCP_STATE_ERROR;
+            if (dhcp_state == TIKU_KITS_NET_DHCP_STATE_RENEWING ||
+                dhcp_state == TIKU_KITS_NET_DHCP_STATE_REBINDING) {
+                /* Keep existing lease until monotonic expiry; caller decides
+                 * whether to rebind or expire. */
+                dhcp_state = TIKU_KITS_NET_DHCP_STATE_BOUND;
+            } else {
+                tiku_kits_net_ipv4_set_addr(saved_ip);
+                dhcp_state = TIKU_KITS_NET_DHCP_STATE_ERROR;
+            }
             return TIKU_KITS_NET_DHCP_EVT_TIMEOUT;
         }
 
@@ -606,6 +651,12 @@ tiku_kits_net_dhcp_poll(void)
             } else if (dhcp_state ==
                        TIKU_KITS_NET_DHCP_STATE_REQUESTING) {
                 dhcp_send(TIKU_KITS_NET_DHCP_MSG_REQUEST);
+            } else if (dhcp_state ==
+                       TIKU_KITS_NET_DHCP_STATE_RENEWING) {
+                dhcp_send_ex(TIKU_KITS_NET_DHCP_MSG_REQUEST, DHCP_TX_RENEW);
+            } else if (dhcp_state ==
+                       TIKU_KITS_NET_DHCP_STATE_REBINDING) {
+                dhcp_send_ex(TIKU_KITS_NET_DHCP_MSG_REQUEST, DHCP_TX_REBIND);
             }
         }
 
@@ -627,13 +678,24 @@ tiku_kits_net_dhcp_poll(void)
         /* ACK received -- lease is active */
         tiku_kits_net_udp_unbind(TIKU_KITS_NET_DHCP_CLIENT_PORT);
         tiku_kits_net_ipv4_set_addr(lease.ip);
+        tiku_kits_net_ipv4_set_netmask(lease.mask);
+        tiku_kits_net_ipv4_set_gateway(lease.gateway);
         dhcp_state = TIKU_KITS_NET_DHCP_STATE_BOUND;
         break;
 
     case TIKU_KITS_NET_DHCP_EVT_NAK:
         /* NAK -- server rejected the request */
         tiku_kits_net_udp_unbind(TIKU_KITS_NET_DHCP_CLIENT_PORT);
-        tiku_kits_net_ipv4_set_addr(saved_ip);
+        if (dhcp_state == TIKU_KITS_NET_DHCP_STATE_RENEWING ||
+            dhcp_state == TIKU_KITS_NET_DHCP_STATE_REBINDING) {
+            static const uint8_t zero_ip[4] = {0, 0, 0, 0};
+            memset(&lease, 0, sizeof(lease));
+            tiku_kits_net_ipv4_set_addr(zero_ip);
+            tiku_kits_net_ipv4_set_netmask(zero_ip);
+            tiku_kits_net_ipv4_set_gateway(zero_ip);
+        } else {
+            tiku_kits_net_ipv4_set_addr(saved_ip);
+        }
         dhcp_state = TIKU_KITS_NET_DHCP_STATE_ERROR;
         break;
 
@@ -676,10 +738,84 @@ tiku_kits_net_dhcp_get_state(void)
 const tiku_kits_net_dhcp_lease_t *
 tiku_kits_net_dhcp_get_lease(void)
 {
-    if (dhcp_state != TIKU_KITS_NET_DHCP_STATE_BOUND) {
+    if (dhcp_state != TIKU_KITS_NET_DHCP_STATE_BOUND &&
+        dhcp_state != TIKU_KITS_NET_DHCP_STATE_RENEWING &&
+        dhcp_state != TIKU_KITS_NET_DHCP_STATE_REBINDING) {
         return (void *)0;
     }
     return &lease;
+}
+
+/*---------------------------------------------------------------------------*/
+/* RENEW AND REBIND                                                          */
+/*---------------------------------------------------------------------------*/
+
+int8_t
+tiku_kits_net_dhcp_renew(void)
+{
+    int8_t rc;
+
+    if (dhcp_state != TIKU_KITS_NET_DHCP_STATE_BOUND) {
+        return TIKU_KITS_NET_ERR_PARAM;
+    }
+    if ((lease.server[0] | lease.server[1] | lease.server[2] | lease.server[3]) == 0) {
+        return TIKU_KITS_NET_ERR_PARAM;
+    }
+    if (tiku_kits_net_ipv4_get_link() == (void *)0) {
+        return TIKU_KITS_NET_ERR_NOLINK;
+    }
+
+    xid = (xid == 0u) ? 0x54494B55UL : (xid + 1u);
+    retries = 0;
+    pending_evt = TIKU_KITS_NET_DHCP_EVT_NONE;
+
+    rc = tiku_kits_net_udp_bind(TIKU_KITS_NET_DHCP_CLIENT_PORT, dhcp_recv_cb);
+    if (rc != TIKU_KITS_NET_OK) {
+        return rc;
+    }
+
+    dhcp_state = TIKU_KITS_NET_DHCP_STATE_RENEWING;
+    rc = dhcp_send_ex(TIKU_KITS_NET_DHCP_MSG_REQUEST, DHCP_TX_RENEW);
+    if (rc != TIKU_KITS_NET_OK) {
+        tiku_kits_net_udp_unbind(TIKU_KITS_NET_DHCP_CLIENT_PORT);
+        dhcp_state = TIKU_KITS_NET_DHCP_STATE_BOUND;
+        return rc;
+    }
+    return TIKU_KITS_NET_OK;
+}
+
+int8_t
+tiku_kits_net_dhcp_rebind(void)
+{
+    int8_t rc;
+
+    if (dhcp_state != TIKU_KITS_NET_DHCP_STATE_BOUND &&
+        dhcp_state != TIKU_KITS_NET_DHCP_STATE_RENEWING) {
+        return TIKU_KITS_NET_ERR_PARAM;
+    }
+    if (tiku_kits_net_ipv4_get_link() == (void *)0) {
+        return TIKU_KITS_NET_ERR_NOLINK;
+    }
+
+    xid = (xid == 0u) ? 0x54494B55UL : (xid + 1u);
+    retries = 0;
+    pending_evt = TIKU_KITS_NET_DHCP_EVT_NONE;
+
+    tiku_kits_net_udp_unbind(TIKU_KITS_NET_DHCP_CLIENT_PORT);
+    rc = tiku_kits_net_udp_bind(TIKU_KITS_NET_DHCP_CLIENT_PORT, dhcp_recv_cb);
+    if (rc != TIKU_KITS_NET_OK) {
+        dhcp_state = TIKU_KITS_NET_DHCP_STATE_BOUND;
+        return rc;
+    }
+
+    dhcp_state = TIKU_KITS_NET_DHCP_STATE_REBINDING;
+    rc = dhcp_send_ex(TIKU_KITS_NET_DHCP_MSG_REQUEST, DHCP_TX_REBIND);
+    if (rc != TIKU_KITS_NET_OK) {
+        tiku_kits_net_udp_unbind(TIKU_KITS_NET_DHCP_CLIENT_PORT);
+        dhcp_state = TIKU_KITS_NET_DHCP_STATE_BOUND;
+        return rc;
+    }
+    return TIKU_KITS_NET_OK;
 }
 
 /*---------------------------------------------------------------------------*/
@@ -687,11 +823,11 @@ tiku_kits_net_dhcp_get_lease(void)
 /*---------------------------------------------------------------------------*/
 
 /*
- * If currently BOUND, briefly re-binds the client port, sends a
- * DHCPRELEASE to the server (so it can reclaim the address), and
- * unbinds.  Resets the state to IDLE and clears pending events.
- * The system IP is NOT cleared -- the caller should set a new
- * address or call dhcp_start() for a fresh lease.
+ * If currently BOUND (or renewing/rebinding), briefly re-binds the client
+ * port, sends a DHCPRELEASE to the server (so it can reclaim the address),
+ * and unbinds.  Resets the state to IDLE and clears pending events.
+ * The system IP is NOT cleared -- the caller should set a new address or
+ * call dhcp_start() for a fresh lease.
  */
 
 /**
@@ -700,8 +836,11 @@ tiku_kits_net_dhcp_get_lease(void)
 int8_t
 tiku_kits_net_dhcp_release(void)
 {
-    if (dhcp_state == TIKU_KITS_NET_DHCP_STATE_BOUND) {
+    if (dhcp_state == TIKU_KITS_NET_DHCP_STATE_BOUND ||
+        dhcp_state == TIKU_KITS_NET_DHCP_STATE_RENEWING ||
+        dhcp_state == TIKU_KITS_NET_DHCP_STATE_REBINDING) {
         /* Rebind port briefly to send the release */
+        tiku_kits_net_udp_unbind(TIKU_KITS_NET_DHCP_CLIENT_PORT);
         tiku_kits_net_udp_bind(TIKU_KITS_NET_DHCP_CLIENT_PORT,
                                 dhcp_recv_cb);
         dhcp_send(TIKU_KITS_NET_DHCP_MSG_RELEASE);
@@ -753,7 +892,9 @@ TIKU_PROCESS_THREAD(tiku_kits_net_dhcp_process, ev, data)
      * eventual timeout, reverting the IP to the saved default.  That double
      * start was the "wifi up #1 -> 0.0.0.0, #2 -> bound" flakiness. */
     if (dhcp_state != TIKU_KITS_NET_DHCP_STATE_DISCOVER_SENT &&
-        dhcp_state != TIKU_KITS_NET_DHCP_STATE_REQUESTING) {
+        dhcp_state != TIKU_KITS_NET_DHCP_STATE_REQUESTING &&
+        dhcp_state != TIKU_KITS_NET_DHCP_STATE_RENEWING &&
+        dhcp_state != TIKU_KITS_NET_DHCP_STATE_REBINDING) {
         /* Wait for the net process to initialise SLIP and the link */
         tiku_timer_set_event(&dhcp_timer,
                               TIKU_CLOCK_SECOND * DHCP_BOOT_DELAY_SEC);
@@ -768,7 +909,9 @@ TIKU_PROCESS_THREAD(tiku_kits_net_dhcp_process, ev, data)
 
     /* Poll until BOUND or ERROR */
     while (dhcp_state == TIKU_KITS_NET_DHCP_STATE_DISCOVER_SENT ||
-           dhcp_state == TIKU_KITS_NET_DHCP_STATE_REQUESTING) {
+           dhcp_state == TIKU_KITS_NET_DHCP_STATE_REQUESTING ||
+           dhcp_state == TIKU_KITS_NET_DHCP_STATE_RENEWING ||
+           dhcp_state == TIKU_KITS_NET_DHCP_STATE_REBINDING) {
 
         tiku_timer_set_event(&dhcp_timer, DHCP_POLL_TICKS);
         TIKU_PROCESS_WAIT_EVENT_UNTIL(ev == TIKU_EVENT_TIMER);

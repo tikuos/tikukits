@@ -48,6 +48,8 @@
 #include <arch/esp32p4/tiku_timer_arch.h>
 #elif defined(PLATFORM_ESP32S31)
 #include <arch/esp32s31/tiku_timer_arch.h>
+#elif defined(TIKU_TEST_HOST)
+/* Host unit tests supply mocked clock symbols without arch headers. */
 #else
 #error "tikukits/net/ipv4/dns: unsupported platform"
 #endif

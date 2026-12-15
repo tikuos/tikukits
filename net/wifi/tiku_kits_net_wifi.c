@@ -514,27 +514,30 @@ wifi_send(const uint8_t *pkt, uint16_t len)
     if (ipv4_dst_is_broadcast(&pkt[16])) {
         for (i = 0U; i < 6U; ++i) dst[i] = 0xFFU;
     } else {
-        /* Next-hop selection: an on-subnet dst is reached directly; an off-subnet
-         * dst (e.g. the internet) is reached via the default gateway. Resolve the
-         * NEXT HOP's MAC, not the final dst's. Subnet + gateway come from the DHCP
-         * lease; with no lease, on-subnet is assumed. */
+        /* Next-hop selection: an on-subnet dst is reached directly; an
+         * off-subnet dst is reached via the effective default gateway.
+         * Prefer the IPv4 effective route tuple (populated on static apply
+         * or DHCP bind), falling back to any active DHCP lease. */
         const uint8_t *nexthop = &pkt[16];
-        const tiku_kits_net_dhcp_lease_t *lease = tiku_kits_net_dhcp_get_lease();
-        if (lease != (const tiku_kits_net_dhcp_lease_t *)0) {
-            const uint8_t *our = tiku_kits_net_ipv4_get_addr();
-            uint8_t onsubnet = 1U;
-            if (our != (const uint8_t *)0) {
-                for (i = 0U; i < 4U; ++i) {
-                    if ((pkt[16U + i] & lease->mask[i]) !=
-                        (our[i]        & lease->mask[i])) {
-                        onsubnet = 0U;
-                        break;
-                    }
-                }
+        const uint8_t *our = tiku_kits_net_ipv4_get_addr();
+        const uint8_t *mask = tiku_kits_net_ipv4_get_netmask();
+        const uint8_t *gw = tiku_kits_net_ipv4_get_gateway();
+        uint8_t has_mask = (uint8_t)(mask != (const uint8_t *)0 &&
+                                     (mask[0] | mask[1] | mask[2] | mask[3]) != 0u);
+        uint8_t has_gw = (uint8_t)(gw != (const uint8_t *)0 &&
+                                   (gw[0] | gw[1] | gw[2] | gw[3]) != 0u);
+        if (!has_mask) {
+            const tiku_kits_net_dhcp_lease_t *lease = tiku_kits_net_dhcp_get_lease();
+            if (lease != (const tiku_kits_net_dhcp_lease_t *)0) {
+                mask = lease->mask;
+                gw = lease->gateway;
+                has_mask = (uint8_t)((mask[0] | mask[1] | mask[2] | mask[3]) != 0u);
+                has_gw = (uint8_t)((gw[0] | gw[1] | gw[2] | gw[3]) != 0u);
             }
-            if (onsubnet == 0U) {
-                nexthop = lease->gateway;
-            }
+        }
+        if (has_mask && has_gw && our != (const uint8_t *)0 &&
+            !tiku_kits_net_ipv4_same_subnet(&pkt[16], our, mask)) {
+            nexthop = gw;
         }
         if (arp_cache_lookup(nexthop, dst)) {
             /* dst now holds the cached MAC for the next hop. */
@@ -621,6 +624,8 @@ void tiku_kits_net_wifi_reset(void)
     tiku_kits_net_dhcp_init();
 #endif
     tiku_kits_net_ipv4_set_addr(zero);
+    tiku_kits_net_ipv4_set_netmask(zero);
+    tiku_kits_net_ipv4_set_gateway(zero);
 #if TIKU_KITS_NET_TCP_ENABLE
     tiku_kits_net_tcp_link_down();
 #endif

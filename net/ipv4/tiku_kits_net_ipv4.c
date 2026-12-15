@@ -51,6 +51,8 @@
 #include <arch/esp32s31/tiku_uart_arch.h>
 #elif defined(PLATFORM_ESP32P4)
 #include <arch/esp32p4/tiku_device_select.h>
+#elif defined(TIKU_TEST_HOST)
+/* Host unit tests supply mocked clock/link symbols without arch headers. */
 #else
 #error "tikukits/net/ipv4: unsupported platform"
 #endif
@@ -78,6 +80,14 @@ static uint16_t net_buf_len;
 /** The local IPv4 address, initialised from the TIKU_KITS_NET_IP_ADDR macro.
  *  Mutable so that DHCP (or other runtime config) can update it. */
 static tiku_kits_net_ip4_addr_t our_addr = {TIKU_KITS_NET_IP_ADDR};
+
+/** Effective subnet mask and default gateway (all zeros until configured
+ *  by DHCP or the network manager). */
+static tiku_kits_net_ip4_addr_t our_netmask = {{0, 0, 0, 0}};
+static tiku_kits_net_ip4_addr_t our_gateway = {{0, 0, 0, 0}};
+
+/** 1 once tiku_kits_net_process has completed one-time init. */
+static uint8_t net_ready;
 
 /** Active link-layer backend (set by ipv4_set_link, NULL at startup) */
 static const tiku_kits_net_link_t *active_link;
@@ -343,6 +353,82 @@ tiku_kits_net_ipv4_set_addr(const uint8_t *addr)
     }
 }
 
+const uint8_t *
+tiku_kits_net_ipv4_get_netmask(void)
+{
+    return our_netmask.b;
+}
+
+void
+tiku_kits_net_ipv4_set_netmask(const uint8_t *mask)
+{
+    if (mask != (void *)0) {
+        our_netmask.b[0] = mask[0];
+        our_netmask.b[1] = mask[1];
+        our_netmask.b[2] = mask[2];
+        our_netmask.b[3] = mask[3];
+    }
+}
+
+const uint8_t *
+tiku_kits_net_ipv4_get_gateway(void)
+{
+    return our_gateway.b;
+}
+
+void
+tiku_kits_net_ipv4_set_gateway(const uint8_t *gateway)
+{
+    if (gateway != (void *)0) {
+        our_gateway.b[0] = gateway[0];
+        our_gateway.b[1] = gateway[1];
+        our_gateway.b[2] = gateway[2];
+        our_gateway.b[3] = gateway[3];
+    }
+}
+
+uint8_t
+tiku_kits_net_ipv4_mask_valid(const uint8_t mask[4])
+{
+    uint32_t m;
+    uint32_t inv;
+
+    if (mask == (void *)0) {
+        return 0;
+    }
+    m = ((uint32_t)mask[0] << 24) | ((uint32_t)mask[1] << 16) |
+        ((uint32_t)mask[2] << 8)  |  (uint32_t)mask[3];
+    if (m == 0u) {
+        return 0;
+    }
+    inv = ~m;
+    return (uint8_t)((inv & (inv + 1u)) == 0u);
+}
+
+uint8_t
+tiku_kits_net_ipv4_same_subnet(const uint8_t a[4],
+                               const uint8_t b[4],
+                               const uint8_t mask[4])
+{
+    uint8_t i;
+
+    if (a == (void *)0 || b == (void *)0 || mask == (void *)0) {
+        return 0;
+    }
+    for (i = 0; i < 4; i++) {
+        if ((a[i] & mask[i]) != (b[i] & mask[i])) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+uint8_t
+tiku_kits_net_ipv4_is_ready(void)
+{
+    return net_ready;
+}
+
 /*---------------------------------------------------------------------------*/
 
 /**
@@ -383,6 +469,39 @@ TIKU_PROCESS_THREAD(tiku_kits_net_process, ev, data)
     TIKU_PROCESS_BEGIN();
 
     /* ---- One-time init ---- */
+#if defined(TIKU_NET_MGR_ENABLE) && TIKU_NET_MGR_ENABLE
+    tiku_kits_net_udp_init();
+#if TIKU_KITS_NET_TCP_ENABLE
+    tiku_kits_net_tcp_init();
+#endif
+    net_buf_len = 0;
+    net_ready = 1;
+    tiku_timer_set_event(&net_timer, TIKU_KITS_NET_POLL_TICKS);
+
+    /* ---- Managed main loop ---- */
+    while (1) {
+        uint8_t budget;
+
+        TIKU_PROCESS_WAIT_EVENT_UNTIL(ev == TIKU_EVENT_TIMER);
+
+        for (budget = 0;
+             budget < 8u && active_link != NULL && active_link->poll_rx != NULL &&
+             active_link->poll_rx(net_buf, TIKU_KITS_NET_MTU, &net_buf_len);
+             budget++) {
+#ifdef TIKU_BOARD_LED1_TOGGLE
+            TIKU_BOARD_LED1_TOGGLE();
+#endif
+            tiku_kits_net_ipv4_input(net_buf, net_buf_len);
+            net_buf_len = 0;
+        }
+
+#if TIKU_KITS_NET_TCP_ENABLE
+        tiku_kits_net_tcp_periodic();
+#endif
+
+        tiku_timer_reset(&net_timer);
+    }
+#else
     tiku_kits_net_slip_init();
     tiku_kits_net_ipv4_set_link(&tiku_kits_net_slip_link);
     tiku_kits_net_udp_init();
@@ -390,6 +509,7 @@ TIKU_PROCESS_THREAD(tiku_kits_net_process, ev, data)
     tiku_kits_net_tcp_init();
 #endif
     net_buf_len = 0;
+    net_ready = 1;
 #if TIKU_DRV_WIFI_IPC_ENABLE
     (void)tiku_kits_net_wifi_init();
 #endif
@@ -437,6 +557,7 @@ TIKU_PROCESS_THREAD(tiku_kits_net_process, ev, data)
 
         tiku_timer_reset(&net_timer);
     }
+#endif
 
     TIKU_PROCESS_END();
 }
