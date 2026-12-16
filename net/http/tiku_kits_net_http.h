@@ -165,6 +165,15 @@
 /** Requested trust model not compiled in (e.g. CERT without HAS_TLS). */
 #define TIKU_KITS_NET_ERR_HTTP_NOSUP    (-15)
 
+/** Wall-clock time missing or untrusted for certificate validation. */
+#define TIKU_KITS_NET_ERR_HTTP_TIME     (-16)
+
+/** Request cancelled by caller or link generation change. */
+#define TIKU_KITS_NET_ERR_HTTP_ABORT    (-17)
+
+/** Response body exceeded caller's bounded buffer capacity. */
+#define TIKU_KITS_NET_ERR_HTTP_TRUNC    (-18)
+
 /*---------------------------------------------------------------------------*/
 /* RESPONSE PARSER                                                           */
 /*---------------------------------------------------------------------------*/
