@@ -69,6 +69,9 @@
 /* ESP32-C61: the LP RNG with its noise sampling on, each word read only
  * once fresh samples are mixed in.  Same read_bytes() contract. */
 #include <arch/esp32c61/tiku_trng_arch.h>
+#elif defined(PLATFORM_ESP32P4)
+/* ESP32-P4: hardware TRNG, same read_bytes() contract. */
+#include <arch/esp32p4/tiku_trng_arch.h>
 #else
 #error "TIKU_KITS_CRYPTO_TLS_RNG_FILL must be defined to a function " \
        "with signature void f(uint8_t *buf, uint8_t len) that provides " \

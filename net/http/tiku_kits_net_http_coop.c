@@ -21,6 +21,11 @@
 #include "../ipv4/tiku_kits_net_ipv4.h"
 #include "../ipv4/tiku_kits_net_tcp.h"
 #include <kernel/cpu/tiku_watchdog.h>
+#if (TIKU_DRV_WIFI_CYW43_ENABLE + 0) || (TIKU_DRV_WIFI_ESP_ENABLE + 0) || \
+    (TIKU_DRV_WIFI_HOSTED_ENABLE + 0)
+#include <interfaces/wireless/tiku_wireless.h>
+#define HTTP_COOP_HAS_WIFI 1
+#endif
 #endif
 
 static uint16_t next_local_port = TIKU_KITS_NET_HTTP_LOCAL_PORT;
@@ -94,6 +99,7 @@ static int valid_path(const char *path)
 #if TIKU_KITS_NET_HTTP_ENABLE && !defined(TIKU_KITS_NET_HTTP_COOP_NO_DEFAULT_OPS)
 
 static volatile uint8_t default_tcp_evt;
+static uint32_t def_dns_last_poll;
 #if TIKU_KITS_NET_HTTP_CERT_ENABLE
 static tiku_kits_net_http_coop_t *default_active;
 #endif
@@ -119,6 +125,9 @@ static void def_pump_active_link(void)
     uint8_t *buf = tiku_kits_net_ipv4_get_buf(&buf_size);
 
     tiku_watchdog_kick();
+#if defined(HTTP_COOP_HAS_WIFI)
+    (void)tiku_wireless_rx_poll();
+#endif
     if (link != NULL && link->poll_rx != NULL && buf != NULL) {
         for (unsigned budget = 0; budget < 8u; budget++) {
             uint16_t pos = 0;
@@ -138,17 +147,36 @@ static void def_pump_active_link(void)
 
 static int8_t def_dns_start(void *ctx, const char *host)
 {
+    uint8_t dns_srv[4];
     (void)ctx;
+
+    if (tiku_kits_net_dns_get_state() == TIKU_KITS_NET_DNS_STATE_SENT) {
+        return TIKU_KITS_NET_ERR_PARAM;
+    }
+    tiku_kits_net_dns_default_server(dns_srv);
+    if (dns_srv[0] != 0u || dns_srv[1] != 0u ||
+        dns_srv[2] != 0u || dns_srv[3] != 0u) {
+        (void)tiku_kits_net_dns_set_server(dns_srv);
+    }
+    def_dns_last_poll = (uint32_t)tiku_clock_time();
     return tiku_kits_net_dns_resolve(host);
 }
 
 static int def_dns_poll(void *ctx, uint8_t ip_out[4])
 {
     tiku_kits_net_dns_state_t st;
+    uint32_t now;
     (void)ctx;
 
-    tiku_kits_net_dns_poll();
     st = tiku_kits_net_dns_get_state();
+    if (st == TIKU_KITS_NET_DNS_STATE_SENT) {
+        now = (uint32_t)tiku_clock_time();
+        if ((uint32_t)(now - def_dns_last_poll) >= (uint32_t)TIKU_CLOCK_SECOND) {
+            def_dns_last_poll = now;
+            (void)tiku_kits_net_dns_poll();
+            st = tiku_kits_net_dns_get_state();
+        }
+    }
     if (st == TIKU_KITS_NET_DNS_STATE_DONE) {
         tiku_kits_net_dns_get_addr(ip_out);
         return 1;
@@ -405,6 +433,53 @@ uint8_t tiku_kits_net_http_coop_feed(tiku_kits_net_http_coop_t *c,
     return 1u;
 }
 
+static uint16_t append_str(uint8_t *buf, uint16_t pos, uint16_t max,
+                           const char *s)
+{
+    while (*s != '\0' && pos < max) {
+        buf[pos++] = (uint8_t)*s++;
+    }
+    return pos;
+}
+
+static uint16_t build_http10_request(const char *method, const char *host,
+                                     const char *path, const char *ua,
+                                     uint16_t body_len,
+                                     uint8_t *buf, uint16_t max)
+{
+    uint16_t p = 0u;
+    const char *agent = (ua != NULL && ua[0] != '\0') ? ua : "TikuOS/0.06";
+
+    /* HTTP/1.0 avoids chunked transfer encoding while preserving Host + UA. */
+    p = append_str(buf, p, max, method);
+    p = append_str(buf, p, max, " ");
+    p = append_str(buf, p, max, path);
+    p = append_str(buf, p, max, " HTTP/1.0\r\nHost: ");
+    p = append_str(buf, p, max, host);
+    p = append_str(buf, p, max, "\r\nUser-Agent: ");
+    p = append_str(buf, p, max, agent);
+    p = append_str(buf, p, max, "\r\nAccept: application/json\r\n");
+    if (body_len > 0u) {
+        char num[8];
+        uint16_t v = body_len;
+        unsigned n = 0u;
+        char rev[8];
+        do {
+            rev[n++] = (char)('0' + (v % 10u));
+            v /= 10u;
+        } while (v > 0u && n < sizeof rev);
+        for (unsigned i = 0u; i < n; i++) {
+            num[i] = rev[n - 1u - i];
+        }
+        num[n] = '\0';
+        p = append_str(buf, p, max, "Content-Type: application/json\r\nContent-Length: ");
+        p = append_str(buf, p, max, num);
+        p = append_str(buf, p, max, "\r\n");
+    }
+    p = append_str(buf, p, max, "Connection: close\r\n\r\n");
+    return p;
+}
+
 int8_t tiku_kits_net_http_coop_start(tiku_kits_net_http_coop_t *c,
                                      const tiku_kits_net_http_coop_req_t *req)
 {
@@ -469,9 +544,9 @@ int8_t tiku_kits_net_http_coop_start(tiku_kits_net_http_coop_t *c,
     c->ops = ops;
     c->ops_ctx = req->ops_ctx;
 
-    req_len = tiku_kits_net_http_build_request(method, c->host, c->path, NULL,
-                                               c->body_len, c->req_buf,
-                                               (uint16_t)sizeof c->req_buf);
+    req_len = build_http10_request(method, c->host, c->path, req->user_agent,
+                                   c->body_len, c->req_buf,
+                                   (uint16_t)sizeof c->req_buf);
     if (req_len >= sizeof c->req_buf) {
         c->state = TIKU_KITS_NET_HTTP_COOP_ERROR;
         c->error = TIKU_KITS_NET_ERR_OVERFLOW;

@@ -27,8 +27,8 @@ extern "C" {
 #endif
 
 #define TIKU_KITS_NET_HTTP_COOP_HOST_MAX    64u
-#define TIKU_KITS_NET_HTTP_COOP_PATH_MAX    192u
-#define TIKU_KITS_NET_HTTP_COOP_REQ_MAX     384u
+#define TIKU_KITS_NET_HTTP_COOP_PATH_MAX    320u
+#define TIKU_KITS_NET_HTTP_COOP_REQ_MAX     512u
 #define TIKU_KITS_NET_HTTP_COOP_MAX_RETRIES 3u
 
 typedef enum {
@@ -74,6 +74,7 @@ typedef struct {
     const char *method;             /**< "GET" or "POST" (NULL -> "GET") */
     const char *host;               /**< Target hostname (SNI + SAN check) */
     const char *path;               /**< Request path starting with '/' */
+    const char *user_agent;         /**< Optional User-Agent (NULL -> TikuOS/0.06) */
     uint16_t    port;               /**< Remote port (0 -> 443) */
     const uint8_t *body;            /**< Optional POST body */
     uint16_t    body_len;           /**< POST body length (0 for GET) */
