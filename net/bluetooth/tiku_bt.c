@@ -155,6 +155,24 @@ const tiku_bt_transport_t *tiku_bt_get_transport(void)
 #define HCI_OP_LE_SET_EXT_SCAN_PARAMS   0x2041U
 #define HCI_OP_LE_SET_EXT_SCAN_ENABLE   0x2042U
 #define HCI_OP_LE_EXT_CREATE_CONNECTION 0x2043U
+#define HCI_OP_LE_SET_PER_ADV_PARAMS    0x203EU
+#define HCI_OP_LE_SET_PER_ADV_DATA      0x203FU
+#define HCI_OP_LE_SET_PER_ADV_ENABLE    0x2040U
+#define HCI_OP_LE_PER_CREATE_SYNC       0x2044U
+#define HCI_OP_LE_PER_CREATE_SYNC_CANCEL 0x2045U
+#define HCI_OP_LE_PER_TERMINATE_SYNC    0x2046U
+/* Periodic advertising and sync are off under a header that does not name
+ * them. */
+#ifndef TIKU_BT_PERIODIC
+#define TIKU_BT_PERIODIC                0
+#endif
+/* Nonzero while a periodic sync is looked for or held: its events come with
+ * no scan, advert or link on. */
+#if (TIKU_BT_PERIODIC + 0)
+#define BT_PSYNC_ACTIVE                 (bt_state.psync.state != 0U)
+#else
+#define BT_PSYNC_ACTIVE                 0
+#endif
 /* Phase 14: SMP crypto offload + encryption key management. The chip
  * has a dedicated AES-128 + P-256 ECDH engine reachable via these LE
  * controller HCI commands, which avoid a software AES/ECDH
@@ -473,6 +491,16 @@ static struct {
         uint8_t len;
         uint8_t data[TIKU_BT_EXT_ADV_MAX];
     } fragments[2];
+#endif
+#if (TIKU_BT_PERIODIC + 0)
+    /* The periodic sync: what the application reads, the controller's
+     * handle, and the report under way: its length so far and its first
+     * bytes. */
+    uint8_t periodic_sets;     /* sets whose periodic train is enabled */
+    tiku_bt_periodic_sync_t psync;
+    uint16_t psync_handle;
+    uint16_t psync_len;
+    uint8_t  psync_data[TIKU_BT_PERIODIC_KEEP];
 #endif
 
     /* Phase 9 — active LE connections. `in_use` is 0 for free slots,
@@ -4840,16 +4868,37 @@ int tiku_bt_advertise_set_active(uint8_t set)
     return set < TIKU_BT_ADV_SET_MAX && !!(bt_state.extra_advertising & (1U << set));
 }
 
+/** @brief Switch off the periodic train of a set that has one enabled. */
+static int bt_periodic_off(uint8_t set)
+{
+#if (TIKU_BT_PERIODIC + 0)
+    uint8_t p[2] = {0U, set};
+    if (bt_state.periodic_sets & (1U << set)) {
+        int rc = bt_ext_command(HCI_OP_LE_SET_PER_ADV_ENABLE, p, 2U);
+        if (rc != TIKU_DRV_OK) return rc;
+        bt_state.periodic_sets &= (uint8_t)~(1U << set);
+    }
+#else
+    (void)set;
+#endif
+    return TIKU_DRV_OK;
+}
+
 int tiku_bt_advertise_set_stop(uint8_t set)
 {
+    int rc;
     if (!set) return tiku_bt_advertise_stop();
     if (set >= TIKU_BT_ADV_SET_MAX) return TIKU_DRV_ERR_INVALID;
     if (!bt_state.ready || !bt_state.ext_commands) return TIKU_DRV_ERR_NOT_PRESENT;
+    /* A controller keeps a train going with its set off: both stop here. */
+    rc = bt_periodic_off(set);
+    if (rc != TIKU_DRV_OK) return rc;
     if (!tiku_bt_advertise_set_active(set)) return TIKU_DRV_OK;
     return bt_extra_enable(set, 0U);
 }
 
-int tiku_bt_advertise_set(uint8_t set, uint8_t primary, uint8_t secondary,
+/** @brief Set up set 1..N-1 and, unless @p hold, start it: its data as AdvData, or as the scan response of a scannable set. */
+static int bt_extra_set(uint8_t set, uint8_t scannable, uint8_t hold, uint8_t primary, uint8_t secondary,
     uint16_t interval_ms, const uint8_t *ad, uint8_t ad_len)
 {
     uint8_t p[25] = {0};
@@ -4865,17 +4914,187 @@ int tiku_bt_advertise_set(uint8_t set, uint8_t primary, uint8_t secondary,
     if (rc != TIKU_DRV_OK) return rc;
     if (iv < 0x20U) iv = 0x20U;
     p[0] = set;
+    p[1] = scannable ? 2U : 0U;
     p[3] = (uint8_t)iv; p[4] = (uint8_t)(iv >> 8);
     p[6] = p[3]; p[7] = p[4];
     p[9] = 7U; p[10] = 1U; p[19] = 0x7FU;
     p[20] = primary; p[22] = secondary; p[23] = set;
     rc = bt_ext_command(HCI_OP_LE_SET_EXT_ADV_PARAMS, p, sizeof p);
     if (rc == TIKU_DRV_OK) rc = bt_extra_address(set);
-    if (rc == TIKU_DRV_OK) rc = bt_ext_data(HCI_OP_LE_SET_EXT_ADV_DATA, set, ad, ad_len);
+    /* A scannable set carries no AD data: what an earlier use left is discarded. */
+    if (rc == TIKU_DRV_OK && scannable) rc = bt_ext_data(HCI_OP_LE_SET_EXT_ADV_DATA, set, ad, 0U);
+    if (rc == TIKU_DRV_OK) rc = bt_ext_data(scannable ? HCI_OP_LE_SET_EXT_SCAN_RSP
+                                                      : HCI_OP_LE_SET_EXT_ADV_DATA, set, ad, ad_len);
+    if (rc == TIKU_DRV_OK && !hold) rc = bt_extra_enable(set, 1U);
+    if (rc == TIKU_DRV_OK) bt_wake_runner();
+    return rc;
+}
+
+int tiku_bt_advertise_set(uint8_t set, uint8_t primary, uint8_t secondary,
+    uint16_t interval_ms, const uint8_t *ad, uint8_t ad_len)
+{
+    return bt_extra_set(set, 0U, 0U, primary, secondary, interval_ms, ad, ad_len);
+}
+
+int tiku_bt_advertise_set_scannable(uint8_t set, uint8_t primary, uint8_t secondary,
+    uint16_t interval_ms, const uint8_t *rsp, uint8_t rsp_len)
+{
+    if (rsp_len == 0U) return TIKU_DRV_ERR_INVALID;
+    return bt_extra_set(set, 1U, 0U, primary, secondary, interval_ms, rsp, rsp_len);
+}
+
+#if (TIKU_BT_PERIODIC + 0)
+/** @brief Give set @p set's periodic train its data, whole or as a first fragment of 248 bytes and the last. */
+static int bt_periodic_load(uint8_t set, const uint8_t *data, uint8_t len)
+{
+    uint8_t p[3U + 248U];
+    uint8_t off = 0U;
+    int rc;
+    p[0] = set;
+    do {
+        uint8_t n = (uint8_t)(len - off);
+        if (n > 248U) n = 248U;
+        p[1] = len <= 248U ? 3U : (off == 0U ? 1U : 2U);
+        p[2] = n;
+        if (n != 0U) memcpy(&p[3], data + off, n);
+        rc = bt_ext_command(HCI_OP_LE_SET_PER_ADV_DATA, p, (uint8_t)(3U + n));
+        if (rc != TIKU_DRV_OK) return rc;
+        off = (uint8_t)(off + n);
+    } while (off < len);
+    return TIKU_DRV_OK;
+}
+
+int tiku_bt_periodic_data(uint8_t set, const uint8_t *data, uint8_t len)
+{
+    if (!set || set >= TIKU_BT_ADV_SET_MAX || (!data && len)) return TIKU_DRV_ERR_INVALID;
+    if (!bt_state.ready || !bt_state.ext_commands) return TIKU_DRV_ERR_NOT_PRESENT;
+    /* A running train takes its data whole, in one command. */
+    if (len > 248U || !(bt_state.periodic_sets & (1U << set))) return TIKU_DRV_ERR_INVALID;
+    return bt_periodic_load(set, data, len);
+}
+
+int tiku_bt_periodic_advertise(uint8_t set, uint8_t primary, uint8_t secondary,
+    uint16_t interval_ms, const uint8_t *ad, uint8_t ad_len,
+    const uint8_t *data, uint8_t len)
+{
+    uint8_t p[7];
+    uint32_t iv = ((uint32_t)interval_ms * 4UL) / 5UL;
+    int rc;
+    if (len > TIKU_BT_EXT_ADV_MAX || (!data && len)) return TIKU_DRV_ERR_INVALID;
+    /* The set's own advertising, which leads scanners to the train, then the
+     * train: its interval in 1.25 ms units, its data, and both switched on. */
+    rc = bt_extra_set(set, 0U, 1U, primary, secondary, 100U, ad, ad_len);
+    if (rc != TIKU_DRV_OK) return rc;
+    if (iv < 6UL) iv = 6UL;
+    if (iv > 0xFFFFUL) iv = 0xFFFFUL;
+    p[0] = set;
+    p[1] = (uint8_t)iv; p[2] = (uint8_t)(iv >> 8);
+    p[3] = p[1]; p[4] = p[2];
+    p[5] = 0U; p[6] = 0U;
+    rc = bt_ext_command(HCI_OP_LE_SET_PER_ADV_PARAMS, p, 7U);
+    if (rc != TIKU_DRV_OK) return rc;
+    rc = bt_periodic_load(set, data, len);
+    if (rc != TIKU_DRV_OK) return rc;
+    p[0] = 1U; p[1] = set;
+    rc = bt_ext_command(HCI_OP_LE_SET_PER_ADV_ENABLE, p, 2U);
+    if (rc == TIKU_DRV_OK) bt_state.periodic_sets |= (uint8_t)(1U << set);
     if (rc == TIKU_DRV_OK) rc = bt_extra_enable(set, 1U);
     if (rc == TIKU_DRV_OK) bt_wake_runner();
     return rc;
 }
+
+int tiku_bt_periodic_stop(uint8_t set)
+{
+    if (!set || set >= TIKU_BT_ADV_SET_MAX) return TIKU_DRV_ERR_INVALID;
+    return tiku_bt_advertise_set_stop(set);
+}
+
+int tiku_bt_periodic_sync(uint8_t addr_type, const uint8_t addr[6], uint8_t sid,
+    uint16_t timeout_ms)
+{
+    uint8_t p[14] = {0};
+    uint16_t to = (uint16_t)(timeout_ms / 10U);
+    uint8_t status = 0U;
+    uint8_t i;
+    int rc;
+    if (!bt_state.ready || !bt_state.ext_commands) return TIKU_DRV_ERR_NOT_PRESENT;
+    if (addr == (const uint8_t *)0 || sid > 15U) return TIKU_DRV_ERR_INVALID;
+    if (bt_state.psync.state != 0U) return TIKU_BT_ERR_BUSY;
+    if (to < 10U) to = 10U;
+    if (to > 0x4000U) to = 0x4000U;
+    p[1] = sid;
+    p[2] = addr_type;
+    for (i = 0U; i < 6U; ++i) p[3U + i] = addr[5U - i];
+    p[11] = (uint8_t)to; p[12] = (uint8_t)(to >> 8);
+    rc = bt_hci_cmd_status(HCI_OP_LE_PER_CREATE_SYNC, p, sizeof p, &status);
+    if (rc != TIKU_DRV_OK) return rc;
+    if (status != 0U) return TIKU_DRV_ERR_INVALID;
+    memset(&bt_state.psync, 0, sizeof bt_state.psync);
+    bt_state.psync.state = 1U;
+    bt_state.psync.sid = sid;
+    bt_state.psync_len = 0U;
+    bt_wake_runner();
+    return TIKU_DRV_OK;
+}
+
+int tiku_bt_periodic_sync_stop(void)
+{
+    uint8_t p[2];
+    int rc = TIKU_DRV_OK;
+    if (!bt_state.ready || !bt_state.ext_commands) return TIKU_DRV_ERR_NOT_PRESENT;
+    if (bt_state.psync.state == 1U) {
+        rc = bt_ext_command(HCI_OP_LE_PER_CREATE_SYNC_CANCEL, (const uint8_t *)0, 0U);
+    } else if (bt_state.psync.state == 2U) {
+        p[0] = (uint8_t)bt_state.psync_handle;
+        p[1] = (uint8_t)(bt_state.psync_handle >> 8);
+        rc = bt_ext_command(HCI_OP_LE_PER_TERMINATE_SYNC, p, 2U);
+    }
+    if (rc == TIKU_DRV_OK) bt_state.psync.state = 0U;
+    return rc;
+}
+
+void tiku_bt_periodic_sync_info(tiku_bt_periodic_sync_t *out)
+{
+    if (out != (tiku_bt_periodic_sync_t *)0) *out = bt_state.psync;
+}
+
+/** @brief Follow the sync: established or not, a report's fragment, or lost. */
+static void bt_periodic_event(const uint8_t *pkt, int len)
+{
+    if (pkt[3] == 0x0EU && len >= 19) {
+        if (bt_state.psync.state != 1U) return;
+        if (pkt[4] != 0U) {
+            bt_state.psync.state = 0U;
+            return;
+        }
+        bt_state.psync_handle = (uint16_t)(pkt[5] | ((uint16_t)pkt[6] << 8));
+        bt_state.psync.state = 2U;
+        bt_state.psync.phy = pkt[15];
+        bt_state.psync.interval = (uint16_t)(pkt[16] | ((uint16_t)pkt[17] << 8));
+        bt_state.psync_len = 0U;
+    } else if (pkt[3] == 0x0FU && len >= 11 && len >= 11 + pkt[10]) {
+        uint8_t n = pkt[10];
+        uint8_t i;
+        if (bt_state.psync.state != 2U ||
+            (uint16_t)(pkt[4] | ((uint16_t)pkt[5] << 8)) != bt_state.psync_handle) return;
+        /* The first bytes of the report are kept, and its whole length counted. */
+        for (i = 0U; i < n && bt_state.psync_len + i < TIKU_BT_PERIODIC_KEEP; ++i) {
+            bt_state.psync_data[bt_state.psync_len + i] = pkt[11U + i];
+        }
+        bt_state.psync_len = (uint16_t)(bt_state.psync_len + n);
+        if (pkt[9] == 1U) return;
+        if (pkt[9] == 0U) {
+            bt_state.psync.len = bt_state.psync_len;
+            memcpy(bt_state.psync.data, bt_state.psync_data, TIKU_BT_PERIODIC_KEEP);
+            bt_state.psync.rssi_dbm = (int8_t)pkt[7];
+            bt_state.psync.reports++;
+        }
+        bt_state.psync_len = 0U;
+    } else if (pkt[3] == 0x10U && len >= 6) {
+        if (bt_state.psync.state == 2U) bt_state.psync.state = 0U;
+    }
+}
+#endif
 
 /** @brief Configure and enable advertising set zero; failures leave it off. */
 static int bt_ext_advertise_setup(uint8_t properties, uint8_t primary,
@@ -5398,6 +5617,12 @@ static void bt_handle_le_meta(const uint8_t *pkt, int len)
         bt_ext_reports(pkt, len);
         return;
     }
+#if (TIKU_BT_PERIODIC + 0)
+    if (pkt[3] >= 0x0EU && pkt[3] <= 0x10U) {
+        bt_periodic_event(pkt, len);
+        return;
+    }
+#endif
 #endif
     if (len < 5) return;
     if (pkt[1] != HCI_EVT_LE_META) return;
@@ -5922,6 +6147,10 @@ int tiku_bt_init(void)
 {
 #if (TIKU_BT_EXTENDED + 0)
     bt_state.ext_commands = 0U;
+#if (TIKU_BT_PERIODIC + 0)
+    bt_state.psync.state = 0U;
+    bt_state.periodic_sets = 0U;
+#endif
     bt_state.extra_advertising = bt_state.extra_private = 0U;
     bt_state.adv_tx_power = 127;
     bt_state.adv_primary = 0U;
@@ -6045,10 +6274,13 @@ int tiku_bt_init(void)
              * TIKU_BT_LINK_UPDATE, Remote Connection Parameter Request (6)
              * and PHY Update Complete (12) too.  Extended profiles add
              * Enhanced Connection Complete, Extended Advertising Report,
-             * Scan Timeout and Advertising Set Terminated. */
+             * Scan Timeout and Advertising Set Terminated; TIKU_BT_PERIODIC
+             * adds Periodic Advertising Sync Established, Report and Sync
+             * Lost (13-15). */
             static const uint8_t le_mask[8] = {
                 (uint8_t)(0xDFU | ((TIKU_BT_LINK_UPDATE + 0) ? 0x20U : 0U)),
                 (uint8_t)(0x01U | ((TIKU_BT_EXTENDED + 0) ? 0x12U : 0U)
+                         | ((TIKU_BT_PERIODIC + 0) ? 0xE0U : 0U)
                          | ((TIKU_BT_LINK_UPDATE + 0) ? 0x08U
                                                                   : 0x00U)),
                 (TIKU_BT_EXTENDED + 0) ? 0x03U : 0U,
@@ -6570,6 +6802,10 @@ void tiku_bt_shutdown(void)
     }
 #if (TIKU_BT_EXTENDED + 0)
     bt_state.ext_commands = 0U;
+#if (TIKU_BT_PERIODIC + 0)
+    bt_state.psync.state = 0U;
+    bt_state.periodic_sets = 0U;
+#endif
     bt_state.extra_advertising = bt_state.extra_private = 0U;
     bt_state.adv_tx_power = 127;
     bt_state.adv_primary = 0U;
@@ -7611,6 +7847,7 @@ void tiku_bt_poll(void)
     if (bt_state.scanning == 0U
         && !tiku_bt_is_advertising()
         && bt_state.connecting == 0U
+        && !BT_PSYNC_ACTIVE
         && bt_any_connection() == 0) {
         /* Nothing on-air that could produce events. The empty-ring
          * recv() costs one bp_read32 (~30 us) plus the runner-loop
@@ -7667,6 +7904,7 @@ TIKU_PROCESS_THREAD(tiku_bt_runner, ev, data)
             && (bt_state.scanning
                 || tiku_bt_is_advertising()
                 || bt_state.connecting
+                || BT_PSYNC_ACTIVE
                 || bt_any_connection())) {
             PT_WAIT_UNTIL_TIMEOUT(process_pt, &rx_drain_timer, 0, 1U);
         } else {
