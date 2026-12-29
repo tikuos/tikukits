@@ -21,6 +21,7 @@
 /*---------------------------------------------------------------------------*/
 
 #include "../tiku_kits_crypto.h"
+#include <kernel/crypto/sw/tiku_crypto_sw.h>
 
 /*---------------------------------------------------------------------------*/
 /* CONSTANTS                                                                 */
@@ -53,24 +54,8 @@
  * tiku_kits_crypto_aes128_encrypt(&ctx, pt, ct);
  */
 
-/**
- * @brief  AES-128 context holding the expanded round keys.
- *
- * @struct tiku_kits_crypto_aes128_ctx
- * @code
- * tiku_kits_crypto_aes128_ctx_t ctx;
- * uint8_t key[16] = { ... };
- * uint8_t pt[16]  = { ... };
- * uint8_t ct[16];
- * @endcode
- */
-typedef struct tiku_kits_crypto_aes128_ctx {
-    /** Expanded round keys, sized for AES-256 (15 x 16 = 240 bytes); an
-     *  AES-128 schedule uses the first 176.  @ref rounds selects the count. */
-    uint8_t round_keys[(TIKU_KITS_CRYPTO_AES256_NUM_ROUNDS + 1)
-                       * TIKU_KITS_CRYPTO_AES128_BLOCK_SIZE];
-    uint8_t rounds;     /**< 10 for AES-128, 14 for AES-256 */
-} tiku_kits_crypto_aes128_ctx_t;
+/** @brief The expanded round keys of an AES-128 or AES-256 key. */
+typedef tiku_crypto_sw_aes_t tiku_kits_crypto_aes128_ctx_t;
 
 /*---------------------------------------------------------------------------*/
 /* PUBLIC API                                                                */
@@ -93,8 +78,7 @@ int tiku_kits_crypto_aes128_init(tiku_kits_crypto_aes128_ctx_t *ctx,
 
 /**
  * @brief Expand a 32-byte key into the AES-256 round-key schedule (FIPS 197,
- *        Nk=8, Nr=14).  Shares the encrypt routine with AES-128 via the
- *        context's @c rounds field.  Encrypt-only (no inverse schedule).
+ *        Nk=8, Nr=14); encrypt and decrypt take either schedule.
  * @param ctx  Context to initialize.
  * @param key  32-byte key.
  */

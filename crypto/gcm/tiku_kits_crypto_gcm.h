@@ -25,8 +25,7 @@
 /*---------------------------------------------------------------------------*/
 
 #include "../tiku_kits_crypto.h"
-#include "../aes128/tiku_kits_crypto_aes128.h"
-#include <hal/tiku_crypto_hal.h>
+#include <stdint.h>
 
 /*---------------------------------------------------------------------------*/
 /* CONSTANTS                                                                 */
@@ -43,37 +42,16 @@
 /*---------------------------------------------------------------------------*/
 
 /*
- * Holds the expanded AES-128 round keys (176 bytes) and the
- * GHASH subkey H = AES(K, 0^128) (16 bytes).  Must be
- * initialized with @ref tiku_kits_crypto_gcm_init before use.
  * Example:
  * tiku_kits_crypto_gcm_init(&ctx, key);
  * tiku_kits_crypto_gcm_encrypt(&ctx, nonce, NULL, 0,
  * pt, 64, ct, tag);
  */
 
-/**
- * @brief  AES-128-GCM context (192 bytes).
- *
- * @struct tiku_kits_crypto_gcm_ctx
- * @code
- * tiku_kits_crypto_gcm_ctx_t ctx;
- * uint8_t key[16]   = { ... };
- * uint8_t nonce[12] = { ... };
- * uint8_t pt[64], ct[64], tag[16];
- * @endcode
- */
+/** @brief  AES-GCM context: the key, which the kernel expands per message. */
 typedef struct tiku_kits_crypto_gcm_ctx {
-    /** AES-128 context with expanded round keys (176 bytes). */
-    tiku_kits_crypto_aes128_ctx_t aes;
-    /** GHASH subkey H = AES(K, 0^128). */
-    uint8_t h[16];
-#if TIKU_CRYPTO_HW || TIKU_CRYPTO_ENGINE
-    /** Raw key + size, retained for the hardware path (which the software
-     *  round-key schedule cannot reconstruct). */
     uint8_t key[32];
-    uint8_t key_sz;
-#endif
+    uint8_t key_sz;                  /**< 16 or 32 */
 } tiku_kits_crypto_gcm_ctx_t;
 
 /*---------------------------------------------------------------------------*/
@@ -83,9 +61,7 @@ typedef struct tiku_kits_crypto_gcm_ctx {
 /**
  * @brief Initialize AES-128-GCM context from a 16-byte key.
  *
- * Expands the AES-128 key schedule and computes the GHASH subkey
- * H = AES(K, 0^128).  Must be called once before any encrypt or
- * decrypt operation.
+ * Must be called once before any encrypt or decrypt operation.
  *
  * @param[out] ctx  Context to initialize (must not be NULL).
  * @param[in]  key  16-byte encryption key (must not be NULL).

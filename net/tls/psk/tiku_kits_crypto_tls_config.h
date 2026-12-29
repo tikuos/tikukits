@@ -52,8 +52,7 @@
  * the TLS client works out of the box; override by defining the macro to
  * your own `void f(uint8_t*, uint8_t)` before this header / via EXTRA_CFLAGS.
  */
-#include <hal/tiku_crypto_hal.h>
-#if TIKU_CRYPTO_ENGINE
+#if (TIKU_CRYPTO_ENABLE + 0)
 #include <kernel/crypto/tiku_crypto.h>
 #endif
 #include <hal/tiku_trng_hal.h>
@@ -79,7 +78,7 @@
 static inline void
 tiku_kits_crypto_tls_rng_fill_trng(uint8_t *buf, uint8_t len)
 {
-#if TIKU_CRYPTO_ENGINE
+#if (TIKU_CRYPTO_ENABLE + 0)
     (void)tiku_crypto_random(buf, len);
 #else
     (void)tiku_trng_arch_read_bytes(buf, (size_t)len);

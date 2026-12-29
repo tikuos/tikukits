@@ -22,6 +22,7 @@
 
 #include "../tiku_kits_crypto.h"
 #include <stddef.h>
+#include <kernel/crypto/tiku_crypto.h>
 
 /*---------------------------------------------------------------------------*/
 /* CONSTANTS                                                                 */
@@ -49,24 +50,12 @@
  */
 
 /**
- * @brief SHA-256 incremental hashing context
+ * @brief SHA-256 incremental hashing context: the kernel's.
  *
- * @struct tiku_kits_crypto_sha256_ctx
- * @note After final() the context is left in an undefined state.
- * Call init() again to reuse it for a new message.
- * @code
- * tiku_kits_crypto_sha256_ctx_t ctx;
- * uint8_t digest[TIKU_KITS_CRYPTO_SHA256_DIGEST_SIZE];
- * @endcode
+ * @note After final() the context takes no more data until the next init().
+ * Assigning it copies the hash.
  */
-typedef struct tiku_kits_crypto_sha256_ctx {
-    uint32_t state[8];  /**< Intermediate hash value (H0..H7) */
-    uint8_t  buffer[TIKU_KITS_CRYPTO_SHA256_BLOCK_SIZE];
-                        /**< Partial block accumulation buffer */
-    uint32_t count_lo;  /**< Total message length in bits (low 32) */
-    uint32_t count_hi;  /**< Total message length in bits (high 32) */
-    uint8_t  buf_len;   /**< Bytes currently buffered (0..63) */
-} tiku_kits_crypto_sha256_ctx_t;
+typedef tiku_crypto_hash_t tiku_kits_crypto_sha256_ctx_t;
 
 /*---------------------------------------------------------------------------*/
 /* INITIALIZATION                                                            */

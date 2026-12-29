@@ -18,6 +18,7 @@
 
 #include <stddef.h>
 #include "../tiku_kits_crypto.h"
+#include <kernel/crypto/tiku_crypto.h>
 
 /** @brief SHA-1 block size in bytes. */
 #define TIKU_KITS_CRYPTO_SHA1_BLOCK_SIZE    64
@@ -26,13 +27,7 @@
 #define TIKU_KITS_CRYPTO_SHA1_DIGEST_SIZE   20
 
 /** @brief Incremental SHA-1 state; init, update any number of times, final. */
-typedef struct tiku_kits_crypto_sha1_ctx {
-    uint32_t state[5];  /**< Intermediate hash value (H0..H4) */
-    uint8_t  buffer[TIKU_KITS_CRYPTO_SHA1_BLOCK_SIZE];
-    uint32_t count_lo;  /**< Total message length in bits (low 32) */
-    uint32_t count_hi;  /**< Total message length in bits (high 32) */
-    uint8_t  buf_len;   /**< Bytes currently buffered (0..63) */
-} tiku_kits_crypto_sha1_ctx_t;
+typedef tiku_crypto_hash_t tiku_kits_crypto_sha1_ctx_t;
 
 /** @brief Start a hash. @return TIKU_KITS_CRYPTO_OK, or _ERR_NULL */
 int tiku_kits_crypto_sha1_init(tiku_kits_crypto_sha1_ctx_t *ctx);
