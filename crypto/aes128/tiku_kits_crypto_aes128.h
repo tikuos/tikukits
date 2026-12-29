@@ -45,16 +45,15 @@
 /*---------------------------------------------------------------------------*/
 
 /*
- * The key schedule expands the 16-byte user key into 11 round keys
- * (one for the initial AddRoundKey plus one per round).  Each round
- * key is 16 bytes, giving 176 bytes total.  The context must be
- * initialized with @ref tiku_kits_crypto_aes128_init before use.
+ * The context must be initialized with @ref tiku_kits_crypto_aes128_init
+ * before use.
  * Example:
  * tiku_kits_crypto_aes128_init(&ctx, key);
  * tiku_kits_crypto_aes128_encrypt(&ctx, pt, ct);
  */
 
-/** @brief The expanded round keys of an AES-128 or AES-256 key. */
+/** @brief An AES-128 or AES-256 key made ready: its round keys, or the key
+ *         itself on a port whose AES unit expands it. */
 typedef tiku_crypto_sw_aes_t tiku_kits_crypto_aes128_ctx_t;
 
 /*---------------------------------------------------------------------------*/
@@ -62,11 +61,10 @@ typedef tiku_crypto_sw_aes_t tiku_kits_crypto_aes128_ctx_t;
 /*---------------------------------------------------------------------------*/
 
 /**
- * @brief Expand a 16-byte key into the AES-128 round-key schedule.
+ * @brief Make a 16-byte AES-128 key ready in @p ctx.
  *
- * Must be called once before any encrypt/decrypt operation.  The
- * expanded schedule is stored inside @p ctx and reused for every
- * subsequent block operation until the key changes.
+ * Must be called once before any encrypt/decrypt operation; every
+ * later block operation uses it until the key changes.
  *
  * @param ctx  Context to initialize (must not be NULL).
  * @param key  16-byte encryption key (must not be NULL).
@@ -77,8 +75,8 @@ int tiku_kits_crypto_aes128_init(tiku_kits_crypto_aes128_ctx_t *ctx,
                                  const uint8_t *key);
 
 /**
- * @brief Expand a 32-byte key into the AES-256 round-key schedule (FIPS 197,
- *        Nk=8, Nr=14); encrypt and decrypt take either schedule.
+ * @brief Make a 32-byte AES-256 key ready (FIPS 197, Nk=8, Nr=14); encrypt
+ *        and decrypt take either length.
  * @param ctx  Context to initialize.
  * @param key  32-byte key.
  */
