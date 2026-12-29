@@ -56,27 +56,8 @@
 #if TIKU_CRYPTO_ENGINE
 #include <kernel/crypto/tiku_crypto.h>
 #endif
-#if defined(PLATFORM_RP2350)
-#include <arch/arm-rp2350/tiku_trng_arch.h>
-#elif defined(PLATFORM_AMBIQ)
-#include <arch/ambiq/tiku_trng_arch.h>
-#elif defined(PLATFORM_MSP430)
-/* No hardware TRNG: a SHA-256-conditioned software entropy source
- * (oscillator-ratio jitter + ADC thermal noise). Same read_bytes()
- * contract, so the adapter below is identical. */
-#include <arch/msp430/tiku_trng_arch.h>
-#elif defined(PLATFORM_NORDIC)
-/* nRF54L15: CRACEN ring-oscillator TRNG (no classic NRF_RNG on this die).
- * Same read_bytes() contract, so the adapter below is identical. */
-#include <arch/nordic/tiku_trng_arch.h>
-#elif defined(PLATFORM_ESP32C61)
-/* ESP32-C61: the LP RNG with its noise sampling on, each word read only
- * once fresh samples are mixed in.  Same read_bytes() contract. */
-#include <arch/esp32c61/tiku_trng_arch.h>
-#elif defined(PLATFORM_ESP32P4)
-/* ESP32-P4: hardware TRNG, same read_bytes() contract. */
-#include <arch/esp32p4/tiku_trng_arch.h>
-#else
+#include <hal/tiku_trng_hal.h>
+#if !TIKU_TRNG_HAVE
 #error "TIKU_KITS_CRYPTO_TLS_RNG_FILL must be defined to a function " \
        "with signature void f(uint8_t *buf, uint8_t len) that provides " \
        "cryptographically suitable random bytes."
