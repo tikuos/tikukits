@@ -19,6 +19,9 @@
 
 #include "tiku_kits_crypto_sha256.h"
 #include <hal/tiku_crypto_hal.h>   /* hardware offload + mode knob */
+#if TIKU_CRYPTO_ENGINE
+#include <kernel/crypto/tiku_crypto.h>
+#endif
 #include <string.h>
 
 /*---------------------------------------------------------------------------*/
@@ -174,6 +177,25 @@ static void sha256_compress(uint32_t state[8],
     state[7] += h;
 }
 
+/**
+ * @brief Compress @p blocks whole blocks at @p data into @p state: on the
+ *        kernel's crypto engine when that costs less, else in software.
+ */
+static void sha256_blocks(uint32_t state[8], const uint8_t *data,
+                          size_t blocks)
+{
+#if TIKU_CRYPTO_ENGINE
+    if (tiku_crypto_hash_blocks(TIKU_CRYPTO_SHA256, state, data, blocks) ==
+        TIKU_CRYPTO_OK) {
+        return;
+    }
+#endif
+    for (; blocks > 0; blocks--) {
+        sha256_compress(state, data);
+        data += TIKU_KITS_CRYPTO_SHA256_BLOCK_SIZE;
+    }
+}
+
 /*---------------------------------------------------------------------------*/
 /* INITIALIZATION                                                            */
 /*---------------------------------------------------------------------------*/
@@ -243,6 +265,16 @@ int tiku_kits_crypto_sha256_update(
     ctx->count_hi += (uint32_t)((uint32_t)len >> 29);
 
     while (len > 0) {
+        /* With nothing buffered, whole blocks go straight from data. */
+        if (ctx->buf_len == 0 && len >= TIKU_KITS_CRYPTO_SHA256_BLOCK_SIZE) {
+            size_t blocks = len / TIKU_KITS_CRYPTO_SHA256_BLOCK_SIZE;
+
+            sha256_blocks(ctx->state, data, blocks);
+            data += blocks * TIKU_KITS_CRYPTO_SHA256_BLOCK_SIZE;
+            len  -= blocks * TIKU_KITS_CRYPTO_SHA256_BLOCK_SIZE;
+            continue;
+        }
+
         /* Fill the internal buffer up to BLOCK_SIZE bytes. */
         size_t space = TIKU_KITS_CRYPTO_SHA256_BLOCK_SIZE
                      - ctx->buf_len;
@@ -255,7 +287,7 @@ int tiku_kits_crypto_sha256_update(
 
         /* Compress when a full block is available. */
         if (ctx->buf_len == TIKU_KITS_CRYPTO_SHA256_BLOCK_SIZE) {
-            sha256_compress(ctx->state, ctx->buffer);
+            sha256_blocks(ctx->state, ctx->buffer, 1);
             ctx->buf_len = 0;
         }
     }
@@ -298,7 +330,7 @@ int tiku_kits_crypto_sha256_final(
         memset(ctx->buffer + ctx->buf_len, 0,
                TIKU_KITS_CRYPTO_SHA256_BLOCK_SIZE
                - ctx->buf_len);
-        sha256_compress(ctx->state, ctx->buffer);
+        sha256_blocks(ctx->state, ctx->buffer, 1);
         ctx->buf_len = 0;
     }
 
@@ -311,7 +343,7 @@ int tiku_kits_crypto_sha256_final(
     be32_store(ctx->buffer + 60, ctx->count_lo);
 
     /* Compress the final padded block. */
-    sha256_compress(ctx->state, ctx->buffer);
+    sha256_blocks(ctx->state, ctx->buffer, 1);
 
     /* Write the digest in big-endian byte order. */
     for (i = 0; i < 8; i++) {
@@ -339,6 +371,9 @@ int tiku_kits_crypto_sha256_hash(
 {
     tiku_kits_crypto_sha256_ctx_t ctx;
     int rc;
+#if TIKU_CRYPTO_ENGINE
+    int held;
+#endif
 
     if (data == NULL || digest == NULL) {
         return TIKU_KITS_CRYPTO_ERR_NULL;
@@ -357,15 +392,23 @@ int tiku_kits_crypto_sha256_hash(
     tiku_crypto_hw_count_sw();
 #endif
 
+#if TIKU_CRYPTO_ENGINE
+    /* One hold, so the padding runs on the engine the message powered. */
+    held = tiku_crypto_hash_pays(len) && tiku_crypto_hold() == TIKU_CRYPTO_OK;
+#endif
+
     rc = tiku_kits_crypto_sha256_init(&ctx);
-    if (rc != TIKU_KITS_CRYPTO_OK) {
-        return rc;
+    if (rc == TIKU_KITS_CRYPTO_OK) {
+        rc = tiku_kits_crypto_sha256_update(&ctx, data, len);
+    }
+    if (rc == TIKU_KITS_CRYPTO_OK) {
+        rc = tiku_kits_crypto_sha256_final(&ctx, digest);
     }
 
-    rc = tiku_kits_crypto_sha256_update(&ctx, data, len);
-    if (rc != TIKU_KITS_CRYPTO_OK) {
-        return rc;
+#if TIKU_CRYPTO_ENGINE
+    if (held) {
+        tiku_crypto_release();
     }
-
-    return tiku_kits_crypto_sha256_final(&ctx, digest);
+#endif
+    return rc;
 }
