@@ -19,15 +19,13 @@
 #include <stddef.h>
 #include "../tiku_kits_crypto.h"
 #include "../sha1/tiku_kits_crypto_sha1.h"
+#include <kernel/crypto/tiku_crypto.h>
 
 /** @brief HMAC-SHA1 output size in bytes. */
 #define TIKU_KITS_CRYPTO_HMAC_SHA1_SIZE  20
 
-/** @brief An HMAC in progress: the inner hash open, the outer keyed. */
-typedef struct {
-    tiku_kits_crypto_sha1_ctx_t inner;
-    tiku_kits_crypto_sha1_ctx_t outer;
-} tiku_kits_crypto_hmac_sha1_ctx_t;
+/** @brief An HMAC in progress; assigning it copies it. */
+typedef tiku_crypto_hmac_t tiku_kits_crypto_hmac_sha1_ctx_t;
 
 /** @brief Key a new HMAC; a key over 64 bytes is hashed first.
  *         @return TIKU_KITS_CRYPTO_OK, or _ERR_NULL */

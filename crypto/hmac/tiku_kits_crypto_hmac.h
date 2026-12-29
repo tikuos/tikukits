@@ -4,12 +4,9 @@
  *
  * Authors: Ambuj Varshney <ambuj@tiku-os.org>
  *
- * tiku_kits_crypto_hmac.h - HMAC-SHA256 for embedded systems
+ * tiku_kits_crypto_hmac.h - HMAC-SHA256 in one call
  *
- * Implements HMAC (RFC 2104) using SHA-256 as the underlying hash
- * function.  Designed for ultra-low-power microcontrollers with
- * zero heap allocation -- all intermediate state lives on the stack
- * or in static local arrays.
+ * HMAC (RFC 2104) by kernel/crypto.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -34,13 +31,6 @@
 /*---------------------------------------------------------------------------*/
 /* PUBLIC API                                                                */
 /*---------------------------------------------------------------------------*/
-
-/*
- * Implements RFC 2104 HMAC using SHA-256:
- * MAC = H(K' XOR opad || H(K' XOR ipad || message))
- * If the key is longer than the SHA-256 block size (64 bytes), it is
- * first hashed to 32 bytes.  Keys shorter than 64 bytes are zero-padded.
- */
 
 /**
  * @brief Compute HMAC-SHA256 over a message in one shot.

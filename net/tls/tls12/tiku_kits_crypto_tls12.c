@@ -113,22 +113,9 @@ static void hmac256(const uint8_t *key, size_t kl, const uint8_t *d, size_t dl, 
     tiku_kits_crypto_hmac_sha256(key, kl, d, dl, out);
 }
 
-/* HMAC-SHA384 (block size 128) -- not in the hmac kit, inlined here. */
 static void hmac384(const uint8_t *key, size_t kl, const uint8_t *d, size_t dl, uint8_t out[48])
 {
-    uint8_t k[128], pad[128], ih[48], kh[48]; size_t i;
-    tiku_kits_crypto_sha384_ctx_t c;
-    if (kl > 128) {
-        tiku_kits_crypto_sha384_init(&c); tiku_kits_crypto_sha384_update(&c, key, kl);
-        tiku_kits_crypto_sha384_final(&c, kh); key = kh; kl = 48;
-    }
-    memset(k, 0, 128); memcpy(k, key, kl);
-    for (i = 0; i < 128; i++) pad[i] = k[i] ^ 0x36;
-    tiku_kits_crypto_sha384_init(&c); tiku_kits_crypto_sha384_update(&c, pad, 128);
-    tiku_kits_crypto_sha384_update(&c, d, dl); tiku_kits_crypto_sha384_final(&c, ih);
-    for (i = 0; i < 128; i++) pad[i] = k[i] ^ 0x5c;
-    tiku_kits_crypto_sha384_init(&c); tiku_kits_crypto_sha384_update(&c, pad, 128);
-    tiku_kits_crypto_sha384_update(&c, ih, 48); tiku_kits_crypto_sha384_final(&c, out);
+    (void)tiku_crypto_hmac(TIKU_CRYPTO_SHA384, key, kl, d, dl, out);
 }
 
 /* TLS 1.2 PRF = P_hash(secret, label || seed); hash = SHA-384 if use384 else

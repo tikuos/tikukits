@@ -17,6 +17,7 @@
 #ifndef TIKU_KITS_CRYPTO_SHA384_H_
 #define TIKU_KITS_CRYPTO_SHA384_H_
 
+#include <kernel/crypto/tiku_crypto.h>
 #include <stdint.h>
 #include <stddef.h>
 
@@ -27,15 +28,11 @@ extern "C" {
 #define TIKU_KITS_CRYPTO_SHA384_BLOCK_SIZE   128
 #define TIKU_KITS_CRYPTO_SHA384_DIGEST_SIZE  48
 
-/** Streaming SHA-384 context (SHA-512 state truncated on output). */
-typedef struct tiku_kits_crypto_sha384_ctx {
-    uint64_t state[8];   /**< Intermediate hash value (H0..H7)        */
-    uint8_t  buffer[TIKU_KITS_CRYPTO_SHA384_BLOCK_SIZE];
-    uint64_t count;      /**< Total message length in bits            */
-    uint8_t  buf_len;    /**< Bytes currently buffered (0..127)       */
-} tiku_kits_crypto_sha384_ctx_t;
+/** Streaming SHA-384 context; assigning it copies the hash. */
+typedef tiku_crypto_hash_t tiku_kits_crypto_sha384_ctx_t;
 
-/** Initialise a context with the SHA-384 IV. */
+/** Initialise a context.  @return 0; -1 for NULL, or in a build without
+ *  TIKU_CRYPTO_SHA512_ENABLE */
 int tiku_kits_crypto_sha384_init(tiku_kits_crypto_sha384_ctx_t *ctx);
 
 /** Feed @p len bytes of @p data into the running hash. */
