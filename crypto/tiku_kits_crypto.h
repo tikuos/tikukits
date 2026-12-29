@@ -45,6 +45,7 @@
 #define TIKU_KITS_CRYPTO_ERR_OVERFLOW (-3) /**< Output buffer too small */
 #define TIKU_KITS_CRYPTO_ERR_SIZE    (-4)  /**< Input size invalid */
 #define TIKU_KITS_CRYPTO_ERR_CORRUPT (-5)  /**< Invalid encoded data */
+#define TIKU_KITS_CRYPTO_ERR_ENGINE  (-6)  /**< Crypto engine failed */
 /** @} */
 
 #endif /* TIKU_KITS_CRYPTO_H_ */

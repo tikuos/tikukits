@@ -68,7 +68,7 @@ typedef struct tiku_kits_crypto_gcm_ctx {
     tiku_kits_crypto_aes128_ctx_t aes;
     /** GHASH subkey H = AES(K, 0^128). */
     uint8_t h[16];
-#if TIKU_CRYPTO_HW
+#if TIKU_CRYPTO_HW || TIKU_CRYPTO_ENGINE
     /** Raw key + size, retained for the hardware path (which the software
      *  round-key schedule cannot reconstruct). */
     uint8_t key[32];
@@ -118,7 +118,9 @@ int tiku_kits_crypto_gcm_init(tiku_kits_crypto_gcm_ctx_t *ctx,
  * @param[out] tag     16-byte authentication tag output
  *                     (must not be NULL).
  * @return TIKU_KITS_CRYPTO_OK on success,
- *         TIKU_KITS_CRYPTO_ERR_NULL if a required pointer is NULL.
+ *         TIKU_KITS_CRYPTO_ERR_NULL if a required pointer is NULL,
+ *         TIKU_KITS_CRYPTO_ERR_ENGINE, with ct and tag zeroed, if a crypto
+ *         engine failed on a message encrypted in place.
  */
 int tiku_kits_crypto_gcm_encrypt(
     const tiku_kits_crypto_gcm_ctx_t *ctx,
@@ -154,7 +156,9 @@ int tiku_kits_crypto_gcm_encrypt(
  * (may be NULL if @p ct_len is 0).
  * @return TIKU_KITS_CRYPTO_OK on success,
  * TIKU_KITS_CRYPTO_ERR_NULL if a required pointer is NULL,
- * TIKU_KITS_CRYPTO_ERR_CORRUPT if tag verification fails.
+ * TIKU_KITS_CRYPTO_ERR_CORRUPT if tag verification fails,
+ * TIKU_KITS_CRYPTO_ERR_ENGINE, with pt zeroed, if a crypto engine failed
+ * on a message decrypted in place.
  */
 int tiku_kits_crypto_gcm_decrypt(
     const tiku_kits_crypto_gcm_ctx_t *ctx,

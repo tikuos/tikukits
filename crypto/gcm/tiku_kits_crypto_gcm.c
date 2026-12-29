@@ -20,6 +20,9 @@
 
 #include "tiku_kits_crypto_gcm.h"
 #include <hal/tiku_crypto_hal.h>
+#if TIKU_CRYPTO_ENGINE
+#include <kernel/crypto/tiku_crypto.h>
+#endif
 #include <string.h>
 
 /*---------------------------------------------------------------------------*/
@@ -371,6 +374,16 @@ static void compute_tag(
     }
 }
 
+#if TIKU_CRYPTO_ENGINE
+/** @brief 1 when an engine that returned @p rc overwrote its own input, so
+ *         that the software has nothing left to take over. */
+static int gcm_input_lost(int rc, const uint8_t *in, const uint8_t *out,
+                          size_t len)
+{
+    return rc == TIKU_CRYPTO_ERR_ENGINE && in == out && len != 0U;
+}
+#endif
+
 /*---------------------------------------------------------------------------*/
 /* PUBLIC API                                                                */
 /*---------------------------------------------------------------------------*/
@@ -387,7 +400,7 @@ int tiku_kits_crypto_gcm_init(tiku_kits_crypto_gcm_ctx_t *ctx,
 
     /* Expand the AES-128 key schedule */
     rc = tiku_kits_crypto_aes128_init(&ctx->aes, key);
-#if TIKU_CRYPTO_HW
+#if TIKU_CRYPTO_HW || TIKU_CRYPTO_ENGINE
     memcpy(ctx->key, key, 16); ctx->key_sz = 16u;
 #endif
     if (rc != TIKU_KITS_CRYPTO_OK) {
@@ -414,7 +427,7 @@ int tiku_kits_crypto_gcm_init256(tiku_kits_crypto_gcm_ctx_t *ctx,
     /* AES-256 schedule; the encrypt/CTR/GHASH path is key-size agnostic
      * (it reads the round count from the context). */
     rc = tiku_kits_crypto_aes256_init(&ctx->aes, key);
-#if TIKU_CRYPTO_HW
+#if TIKU_CRYPTO_HW || TIKU_CRYPTO_ENGINE
     memcpy(ctx->key, key, 32); ctx->key_sz = 32u;
 #endif
     if (rc != TIKU_KITS_CRYPTO_OK) {
@@ -454,6 +467,23 @@ int tiku_kits_crypto_gcm_encrypt(
         return TIKU_KITS_CRYPTO_OK;
     }
     tiku_crypto_hw_count_sw();
+#endif
+#if TIKU_CRYPTO_ENGINE
+    {
+        tiku_crypto_key_t key = { ctx->key, ctx->key_sz };
+        tiku_crypto_msg_t m = { nonce, TIKU_KITS_CRYPTO_GCM_NONCE_SIZE,
+                                aad, aad_len, pt, ct, pt_len };
+
+        int rc = tiku_crypto_aead_seal(TIKU_CRYPTO_AES_GCM, &key, &m, tag,
+                                       TIKU_KITS_CRYPTO_GCM_TAG_SIZE);
+
+        if (rc == TIKU_CRYPTO_OK) {
+            return TIKU_KITS_CRYPTO_OK;
+        }
+        if (gcm_input_lost(rc, pt, ct, pt_len)) {
+            return TIKU_KITS_CRYPTO_ERR_ENGINE;
+        }
+    }
 #endif
     /* CTR-mode encrypt starting at counter = 2 */
     if (pt_len > 0) {
@@ -505,6 +535,25 @@ int tiku_kits_crypto_gcm_decrypt(
         return TIKU_KITS_CRYPTO_OK;
     }
     tiku_crypto_hw_count_sw();
+#endif
+#if TIKU_CRYPTO_ENGINE
+    {
+        tiku_crypto_key_t key = { ctx->key, ctx->key_sz };
+        tiku_crypto_msg_t m = { nonce, TIKU_KITS_CRYPTO_GCM_NONCE_SIZE,
+                                aad, aad_len, ct, pt, ct_len };
+        int rc = tiku_crypto_aead_open(TIKU_CRYPTO_AES_GCM, &key, &m, tag,
+                                       TIKU_KITS_CRYPTO_GCM_TAG_SIZE);
+
+        if (rc == TIKU_CRYPTO_OK) {
+            return TIKU_KITS_CRYPTO_OK;
+        }
+        if (rc == TIKU_CRYPTO_ERR_AUTH) {
+            return TIKU_KITS_CRYPTO_ERR_CORRUPT;
+        }
+        if (gcm_input_lost(rc, ct, pt, ct_len)) {
+            return TIKU_KITS_CRYPTO_ERR_ENGINE;
+        }
+    }
 #endif
 
     /* Compute the expected tag over AAD and ciphertext */
