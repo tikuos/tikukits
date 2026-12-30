@@ -11,7 +11,7 @@
  */
 #include "tiku_kits_ml_dense.h"
 #include "tiku_kits_ml_dense_backend.h"
-#include <hal/compute/tiku_compute_dot.h>
+#include <kernel/compute/tiku_compute_dot.h>
 
 /** @brief Check readable or writable span representation and natural alignment. */
 static int valid_span(const void *ptr, uint64_t bytes, uintptr_t alignment)

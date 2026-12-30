@@ -1,9 +1,9 @@
 # Quantized dense inference
 
 `tiku_kits_ml_dense_s8` evaluates one row-major int8 dense layer. Enable it
-with `TIKU_KIT_ML_DENSE_ENABLE=1`; this also includes the shared compute
-HAL. Select `TIKU_COMPUTE_BACKEND=reference`, `p4` or `mve` independently.
-The P4 backend also requires `TIKU_COMPUTE_P4_REV=1`.
+with `TIKU_KIT_ML_DENSE_ENABLE=1`; this also includes the kernel's compute
+service, which runs Helium where the chip has it. On the ESP32-P4,
+`TIKU_COMPUTE_P4_REV=1` selects its vector instructions.
 
 The caller provides dimensions, weights, optional bias, quantization
 metadata, input, output and scratch. No allocation or initialization is

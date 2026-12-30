@@ -13,8 +13,8 @@ TIKU_KIT_ML_ESP_NN_ENABLE=1 TIKU_COMPUTE_P4_REV=1
 ESP_NN_DIR=/absolute/path/to/esp-nn
 ```
 
-The adapter enables `TIKU_P4_HWLOOP_ENABLE=1`. Select the shared fallback
-provider with `TIKU_COMPUTE_BACKEND=reference` or `p4`. CMSIS-NN and ESP-NN
+The adapter enables `TIKU_P4_HWLOOP_ENABLE=1`. Rows it leaves to the
+compute service run on that service's P4 provider. CMSIS-NN and ESP-NN
 cannot be selected in the same build. ESP-NN runs in the TikuKits layer;
 the kernel has no ESP-NN includes, model types or library initialization.
 

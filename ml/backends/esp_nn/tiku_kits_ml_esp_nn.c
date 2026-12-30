@@ -11,7 +11,7 @@
  */
 #include "../../operators/tiku_kits_ml_dense_backend.h"
 #include <arch/esp32p4/compute/tiku_compute_p4_scope.h>
-#include <hal/compute/tiku_compute_internal.h>
+#include <kernel/compute/tiku_compute_internal.h>
 
 /** @brief Pinned ESP-NN v1.4.2 per-tensor dense entry point. */
 extern void tiku_esp_dense_kernel(const int8_t *,
