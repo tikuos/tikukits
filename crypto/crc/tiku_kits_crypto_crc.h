@@ -34,9 +34,8 @@
 /**
  * @brief Compute IEEE 802.3 CRC-32 over a data buffer.
  *
- * Uses the standard reflected polynomial 0xEDB88320 with a 16-entry
- * nibble lookup table (64 bytes) to balance code size and speed on
- * resource-constrained MCUs.
+ * The reflected polynomial 0xEDB88320, started and finished with all ones:
+ * the sum of zlib, PNG and Ethernet.  It is tiku_nvm_crc32() of the kernel.
  *
  * @param[in]  data     Input data buffer
  * @param[in]  len      Length of data in bytes
