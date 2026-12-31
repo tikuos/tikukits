@@ -10,7 +10,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "tiku_kits_ml_model.h"
-#include "../operators/tiku_kits_ml_tensor_internal.h"
+#include <kernel/compute/nn/tiku_nn_check.h>
 #include <string.h>
 
 /** @brief Checked model layout and maximum intermediate/operator storage. */
@@ -33,10 +33,10 @@ static model_layout_t layout(const tiku_kits_ml_model_t *model)
     int32_t zero;
     uint32_t i;
     uint64_t need;
-    if (!ml_span(model,sizeof(*model),_Alignof(tiku_kits_ml_model_t)) ||
+    if (!tiku_nn_span(model,sizeof(*model),_Alignof(tiku_kits_ml_model_t)) ||
         !model->count || !tiku_kits_ml_shape_size(model->input) ||
         model->input_zero_point < -128 || model->input_zero_point > 127 ||
-        !ml_span(model->layers,(uint64_t)model->count * sizeof(*model->layers),
+        !tiku_nn_span(model->layers,(uint64_t)model->count * sizeof(*model->layers),
                  _Alignof(tiku_kits_ml_layer_t))) { return none; }
     shape = model->input;
     zero = model->input_zero_point;
@@ -112,9 +112,9 @@ tiku_kits_ml_dense_status_t tiku_kits_ml_model_s8(const tiku_kits_ml_model_t *mo
     if (!plan.bytes || input_bytes != tiku_kits_ml_shape_size(model->input) ||
         output_capacity < n) { return TIKU_KITS_ML_DENSE_ERR_PARAM; }
     if (!workspace || workspace_bytes < plan.bytes) { return TIKU_KITS_ML_DENSE_ERR_SCRATCH; }
-    if (!ml_span(output,n,1) || !ml_span(workspace,plan.bytes,1)) { return TIKU_KITS_ML_DENSE_ERR_PARAM; }
-    if (ml_overlap(output,n,workspace,plan.bytes)) { return TIKU_KITS_ML_DENSE_ERR_OVERLAP; }
-#define MODEL_READ(p,b,a) do { rc = ml_protect(p,b,a,output,n,workspace,plan.bytes); if (rc) { return rc; } } while (0)
+    if (!tiku_nn_span(output,n,1) || !tiku_nn_span(workspace,plan.bytes,1)) { return TIKU_KITS_ML_DENSE_ERR_PARAM; }
+    if (tiku_nn_overlap(output,n,workspace,plan.bytes)) { return TIKU_KITS_ML_DENSE_ERR_OVERLAP; }
+#define MODEL_READ(p,b,a) do { rc = tiku_nn_protect(p,b,a,output,n,workspace,plan.bytes); if (rc) { return rc; } } while (0)
     MODEL_READ(model,sizeof(*model),_Alignof(tiku_kits_ml_model_t));
     MODEL_READ(model->layers,(uint64_t)model->count * sizeof(*model->layers),_Alignof(tiku_kits_ml_layer_t));
     MODEL_READ(input,input_bytes,1);
@@ -124,7 +124,7 @@ tiku_kits_ml_dense_status_t tiku_kits_ml_model_s8(const tiku_kits_ml_model_t *mo
         const tiku_kits_ml_dense_t *rows = l->kind == TIKU_KITS_ML_LAYER_DENSE ? &l->op.dense :
             l->kind == TIKU_KITS_ML_LAYER_CONV2D ? &l->op.conv.rows : NULL;
         if (rows != NULL) {
-            rc = ml_protect_rows(rows,output,n,workspace,plan.bytes);
+            rc = tiku_nn_protect_rows(rows,output,n,workspace,plan.bytes);
             if (rc) { return rc; }
         }
     }

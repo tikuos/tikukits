@@ -29,10 +29,9 @@ Rows have 16 through 65535 inputs in the P4 vector memory window
 `0x40000000..0x4fffffff`, and a quantization exponent of at least -30.
 Input and weight addresses can be unaligned. The dense operator bounds
 absolute products, bias correction, left shift and output offset before
-calling ESP-NN. Other rows use the checked shared-compute path. The
+calling ESP-NN. Other rows use the kernel's dense layer. The
 numerical contract remains integer double rounding with output publication
-after every row succeeds. Convolution uses this adapter for eligible
-patch reductions through the dense operator.
+after every row succeeds. Convolution does not use the adapter.
 
 The hardware scope stores CFG, PIE enable/state and both hardware-loop
 slots in the calling stack. It restores configuration and loops after the
