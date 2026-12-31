@@ -11,7 +11,7 @@
  */
 #include "tiku_kits_ml_dense.h"
 #include "tiku_kits_ml_dense_backend.h"
-#include <kernel/compute/tiku_compute_dot.h>
+#include <kernel/compute/tiku_compute_row.h>
 
 /** @brief Check readable or writable span representation and natural alignment. */
 static int valid_span(const void *ptr, uint64_t bytes, uintptr_t alignment)
@@ -83,6 +83,7 @@ tiku_kits_ml_dense_status_t tiku_kits_ml_dense_s8(
     tiku_kits_ml_dense_status_t status;
     uint64_t weight_bytes;
     uint32_t r;
+    int run;
     int8_t *staged = scratch;
     if (!valid_span(model, sizeof(*model), _Alignof(tiku_kits_ml_dense_t))) {
         return TIKU_KITS_ML_DENSE_ERR_PARAM;
@@ -119,6 +120,7 @@ tiku_kits_ml_dense_status_t tiku_kits_ml_dense_s8(
         CHECK_READ(m.bias, (uint64_t)m.outputs * sizeof(int32_t), _Alignof(int32_t));
     }
 #undef CHECK_READ
+    run = tiku_compute_rows_begin();
     for (r = 0; r < m.outputs; ++r) {
         uint32_t q = m.quant_count == 1 ? 0 : r;
         const int8_t *weights = m.weights + (size_t)r * m.stride;
@@ -164,9 +166,7 @@ tiku_kits_ml_dense_status_t tiku_kits_ml_dense_s8(
         }
 #undef VENDOR_ROW
 #endif
-        if (tiku_compute_dot_s8(weights, input, m.inputs, &acc) != TIKU_COMPUTE_OK) {
-            return TIKU_KITS_ML_DENSE_ERR_PARAM;
-        }
+        acc = tiku_compute_row_dot_s8(run, weights, input, m.inputs);
         acc -= (int64_t)m.input_zero_point * weight_sum;
         if (m.bias != NULL) {
             acc += m.bias[r];
