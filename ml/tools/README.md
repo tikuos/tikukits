@@ -1,7 +1,8 @@
 # Offline int8 model conversion
 
 `model_import.py` converts JSON or TensorFlow Lite into a C header for
-`tiku_kits_ml_model_s8`. It uses Python's standard library for JSON. Install
+`tiku_kits_ml_model_s8`, or into a `.tkm` file that a board opens from its
+storage. It uses Python's standard library for JSON. Install
 `requirements.txt` in a computer-side Python environment to read TensorFlow
 Lite FlatBuffers. The pinned schema is `tflite==2.18.0`.
 
@@ -12,15 +13,46 @@ python3 -m pip install -r tikukits/ml/tools/requirements.txt
 python3 tikukits/ml/tools/model_import.py network.tflite network.h --symbol network
 python3 tikukits/ml/tools/model_import.py network.tflite network.json --emit-json
 python3 tikukits/ml/tools/model_import.py network.json network.h --symbol network
+python3 tikukits/ml/tools/model_import.py network.tflite network.tkm
 ```
 
 Include the header and query `tiku_kits_ml_model_workspace_size(&network)`.
 Provide that many bytes, exact input bytes and enough output capacity to
 `tiku_kits_ml_model_s8`. Generated weights and metadata are immutable;
 the application decides their placement and supplies writable buffers.
-The device runs static descriptors and does not parse the input file.
+The device does not parse JSON or FlatBuffers. A `.tkm` file is read with
+`tiku_kits_ml_file_open()`, or by the shell's `model` command
+([inference](../inference/README.md)).
 `tiku_kits_ml_model_prepare()` readies a model that runs many times
 ([inference](../inference/README.md)).
+
+## Model files
+
+A `.tkm` file is 32-bit little-endian words and then the weights, biases,
+multipliers and shifts, each at a multiple of 4 bytes. Places are in bytes from
+the start of the file.
+
+| Words | Head |
+| --- | --- |
+| 0 | `TKM1` |
+| 1 | the length of the file in bytes |
+| 2 | CRC-32 of the bytes from word 3 on |
+| 3 | the number of layers |
+| 4 to 7 | the input's height, width, channels and zero point |
+
+Each layer follows with 28 words. Words that its kind does not use are zero, and
+the reader refuses a file where one is not.
+
+| Words | Layer |
+| --- | --- |
+| 0 | kind: 0 dense, 1 Conv2D, 2 pooling, 3 reshape, 4 depthwise, 5 add, 6 softmax |
+| 1 | its input: 0 the layer before, n + 1 layer n, 4294967295 the model's input |
+| 2 to 4 | the shape of its input, or a reshape's output; none for dense |
+| 5 to 14 | kernel, stride, dilation (height, width) and padding (top, bottom, left, right), for a Conv2D, depthwise or pooling layer |
+| 15 on, weighted | inputs of a row, outputs, number of scales, places of weights, bias (0 without one), multipliers and shifts, input and output zero points, clamp |
+| 15 on, pooling | 0 maximum or 1 average, zero point, clamp |
+| 15 on, add | the other input as in word 1, then zero point, multiplier and shift of each input, left shift, multiplier, shift and zero point of the sum, clamp |
+| 15 on, softmax | multiplier, left shift |
 
 ## TensorFlow Lite subset
 

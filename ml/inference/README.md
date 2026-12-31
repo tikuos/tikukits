@@ -101,15 +101,16 @@ unprepared model. So do dense layers in a build with a vendor library, whose
 rows stay on it.
 
 The four int8 reference models of the MLPerf Tiny benchmark on the
-TikuComputer-Apollo's Apollo510 at 96 MHz, prepared, with their weights in the
-MRAM. Energy is above idle at the board's 5 V input:
+TikuComputer-Apollo's Apollo510, prepared, with their weights in the MRAM.
+Energy is above idle at the board's 5 V input. C is the reference code of the
+operators, at `-Os` as TikuOS is built and at `-O2`:
 
-| Model | Weights | Helium | C | Workspace | Prepared layers |
-|---|---|---|---|---|---|
-| keywords, `kws_ref_model` | 22.0 KB | 19.4 ms, 422 µJ | 337 ms, 5.76 mJ | 16.6 KB | 4.2 KB |
-| images, `pretrainedResnet_quant` | 77.4 KB | 44.1 ms, 1.11 mJ | 1.12 s, 20.1 mJ | 53.8 KB | 3.6 KB |
-| person or none, `vww_96_int8` | 208 KB | 60.4 ms, 1.27 mJ | 989 ms, 16.9 mJ | 57.6 KB | 15.3 KB |
-| machine sounds, `ad01_int8` | 264 KB | 2.27 ms, 74.5 µJ | 22.2 ms, 425 µJ | 0.8 KB | 8.1 KB |
+| Model | Weights | Helium, 96 MHz | C `-Os`, 96 MHz | C `-O2`, 96 MHz | Helium, 250 MHz | Workspace | Prepared layers |
+|---|---|---|---|---|---|---|---|
+| keywords, `kws_ref_model` | 22.0 KB | 19.2 ms, 418 µJ | 337 ms, 5.70 mJ | 233 ms, 4.34 mJ | 7.39 ms, 572 µJ | 16.6 KB | 4.2 KB |
+| images, `pretrainedResnet_quant` | 77.4 KB | 44.0 ms, 1.11 mJ | 1.12 s, 19.9 mJ | 709 ms, 14.2 mJ | 17.0 ms, 1.54 mJ | 53.8 KB | 3.6 KB |
+| person or none, `vww_96_int8` | 208 KB | 60.3 ms, 1.27 mJ | 989 ms, 17.0 mJ | 685 ms, 12.5 mJ | 23.6 ms, 1.69 mJ | 57.6 KB | 15.3 KB |
+| machine sounds, `ad01_int8` | 264 KB | 2.25 ms, 74 µJ | 22.2 ms, 420 µJ | 13.7 ms, 303 µJ | 1.40 ms, 108 µJ | 0.8 KB | 8.1 KB |
 
 The keyword model is right on 901 of the benchmark's 1,000 test inputs and the
 image model on 8,707 of the 10,000 test images of CIFAR-10, on a computer. The
@@ -118,13 +119,55 @@ board gave the same outputs for the first 200 and the first 50 of them.
 A depthwise layer that some input could overflow is refused at each run with
 the range status, prepared or not.
 
+### A model from a file
+
+`model_import.py` also writes a model as a `.tkm` file. A program opens it where
+it lies, in `/data` or in any memory it can read, and the weights are read in
+place:
+
+```c
+tiku_kits_ml_model_t model;
+const void *file;
+size_t bytes;
+if (tiku_tfs_map(tiku_vfs_tree_data_store(), "kws.tkm", &file, &bytes) == TFS_OK &&
+    tiku_kits_ml_file_open(&model, file, bytes, layers, sizeof(layers)) == 0) {
+    /* prepare and run it as any other model */
+}
+```
+
+`layers` is `tiku_kits_ml_file_layers_size(file, bytes)` bytes of RAM, 108 a
+layer on the Apollo510. The file and that memory stay as they are while the
+model is in use. `tiku_kits_ml_file_open()` checks the file's length, its CRC-32
+and that every weight and scale lies inside it, and refuses a model that
+`tiku_kits_ml_model_s8()` would refuse.
+
+A shell built with `TIKU_KIT_ML_INFERENCE_ENABLE=1` has the `model` command:
+
+```
+tikuOS:/> model info /data/kws.tkm
+layers: 13
+input: 49 x 10 x 1, 490 bytes
+output: 1 x 1 x 12, 12 bytes
+memory: 5576 bytes prepared, 24128 to run at most
+tikuOS:/> model run /data/kws.tkm /data/clip.bin
+output: -128 -128 -128 -128 -128 -128 -128 127 -128 -128 -128 -128
+largest: 127 at 7
+prepared: 2.838 ms
+run: 18.920 ms
+```
+
+The input is a file of int8 values in the order the model takes them. A count
+after it runs the model that many times and prints the time of one. `recv` puts
+a file into `/data`. Run from their files, the four models above take 18.8, 42.6,
+61.0 and 2.25 ms at 96 MHz.
+
 The offline [model converter](../tools/README.md) imports quantized
 TensorFlow Lite models and versioned JSON into these static C descriptors.
 It rejects unsupported operators, dynamic shapes, asymmetric weights and
 incompatible quantization. Parsing and model
 conversion run on the computer; device execution requires no heap or
-FlatBuffer parser. Neither runtime executes ONNX, attention, softmax or
-recurrent graphs.
+FlatBuffer parser. The chain runs dense layers only, and neither runtime runs
+ONNX files, attention or recurrent layers.
 
 `ml-cnn` runs an imported Conv2D → average pool → reshape → dense model
 whose output is `13`, a generated per-channel model, both prepared as well,

@@ -6,16 +6,17 @@
 #
 # Authors: Ambuj Varshney <ambuj@tiku-os.org>
 #
-# model_import.py - validate model files and emit static quantized descriptors.
+# model_import.py - validate model files, write C descriptors or model files.
 #
 # SPDX-License-Identifier: Apache-2.0
-"""Compile int8 JSON or TensorFlow Lite models into static C metadata."""
+"""Compile int8 JSON or TensorFlow Lite models into a C header or a .tkm model file."""
 import argparse
 import json
 import math
 from pathlib import Path
 import re
 import struct
+import zlib
 
 
 # The tensors a run holds at a time, TIKU_KITS_ML_MODEL_HELD in the runtime.
@@ -206,6 +207,54 @@ def emit_c(model, symbol):
     lines += [f"static const tiku_kits_ml_layer_t {symbol}_layers[] = {{", ",\n".join(entries), "};",
               f"static const tiku_kits_ml_model_t {symbol} = " + "{" + brace(m["input_shape"]) + f',{m["input_zero_point"]},{symbol}_layers,{len(entries)}' + "};", "#endif", ""]
     return "\n".join(lines)
+
+
+KINDS = ["dense", "conv2d", "max_pool2d", "reshape", "depthwise_conv2d", "add", "softmax"]
+
+
+def emit_file(model):
+    """The bytes of a .tkm file, for tiku_kits_ml_file_open(); README.md has its layout."""
+    m = normalize(model)
+    head, record = 8, 28
+    data, base = bytearray(), 4*(head+record*len(m["layers"]))
+
+    def put(values, code):
+        data.extend(bytes(-len(data) % 4))
+        at = base+len(data)
+        data.extend(struct.pack(f"<{len(values)}{code}", *values))
+        return at
+
+    words = []
+    for index, layer in enumerate(m["layers"]):
+        op, zero = layer["op"], layer["input_zero_point"]
+        window = [0]*10
+        if "kernel" in layer:
+            window = layer["kernel"]+layer["stride"]+layer["dilation"]+layer["padding"]
+        if "weights" in layer:
+            rest = [layer["inputs"], layer["outputs"], len(layer["shift"]), put(layer["weights"], "b"),
+                    0 if layer["bias"] is None else put(layer["bias"], "i"), put(layer["multiplier"], "i"),
+                    put(layer["shift"], "b"), zero, layer["output_zero_point"], *layer["activation"]]
+        elif op.endswith("pool2d"):
+            rest = [int(op == "average_pool2d"), zero, *layer["activation"]]
+        elif op == "add":
+            (ma, mb, mo), (sa, sb, so) = layer["multiplier"], layer["shift"]
+            rest = [reference(layer["other"]), zero, ma, sa, layer["other_zero_point"], mb, sb, layer["left_shift"],
+                    mo, so, layer["output_zero_point"], *layer["activation"]]
+        else:
+            rest = [layer["multiplier"], layer["left_shift"]] if op == "softmax" else []
+        dims = {"dense": [0, 0, 0], "reshape": layer.get("shape")}.get(op, layer["input_shape"])
+        kind = KINDS.index(op.replace("average", "max"))
+        words += [kind, 0 if layer["input"] == index-1 else reference(layer["input"]), *dims, *window, *rest]
+        words += [0]*(-len(words) % record)
+    body = struct.pack(f"<{5+len(words)}I", len(m["layers"]), *m["input_shape"], m["input_zero_point"] & 0xffffffff,
+                       *(x & 0xffffffff for x in words))+data
+    require(len(body)+12 <= 0xffffffff, "model file exceeds 32-bit places")
+    return struct.pack("<4sII", b"TKM1", len(body)+12, zlib.crc32(body))+body
+
+
+def reference(layer):
+    """How a descriptor names an earlier layer, or the model's input for -1."""
+    return 0xffffffff if layer < 0 else layer+1
 
 
 def round_away(value):
@@ -423,7 +472,7 @@ def read_tflite(data):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", type=Path)
-    parser.add_argument("output", type=Path)
+    parser.add_argument("output", type=Path, help="a model file for the board if it ends in .tkm, else a C header")
     parser.add_argument("--symbol", default="tiku_model")
     parser.add_argument("--format", choices=("json", "tflite"))
     parser.add_argument("--emit-json", action="store_true", help="write validated JSON instead of C")
@@ -432,8 +481,12 @@ def main():
         fmt = args.format or ("tflite" if args.input.suffix == ".tflite" else "json")
         model = read_tflite(args.input.read_bytes()) if fmt == "tflite" else json.loads(args.input.read_text())
         normalize(model)
-        output = json.dumps(model, indent=2)+"\n" if args.emit_json else emit_c(model, args.symbol)
-        args.output.write_text(output)
+        if args.emit_json:
+            args.output.write_text(json.dumps(model, indent=2)+"\n")
+        elif args.output.suffix == ".tkm":
+            args.output.write_bytes(emit_file(model))
+        else:
+            args.output.write_text(emit_c(model, args.symbol))
     except (ModelError, ValueError, KeyError, TypeError, IndexError, AttributeError, struct.error, ImportError, OSError) as error:
         parser.exit(2, f"model import: {error}\n")
 
