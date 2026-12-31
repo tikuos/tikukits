@@ -53,4 +53,35 @@ tiku_kits_ml_shape_t tiku_kits_ml_model_output_shape(const tiku_kits_ml_model_t 
 tiku_kits_ml_dense_status_t tiku_kits_ml_model_s8(const tiku_kits_ml_model_t *model,
     const int8_t *input, size_t input_bytes, int8_t *output, size_t output_capacity,
     void *workspace, size_t workspace_bytes);
+
+/** @brief A model whose weighted layers are prepared, for tiku_kits_ml_model_run(). */
+typedef struct {
+    const tiku_kits_ml_model_t *model;
+    const void *layers;                 /**< in the memory given to prepare */
+    size_t layers_bytes;
+    tiku_kits_ml_shape_t output;
+    size_t span, scratch, bytes;        /**< of the workspace */
+} tiku_kits_ml_model_ready_t;
+
+/** @brief Memory tiku_kits_ml_model_prepare() fills, in bytes; zero is invalid. */
+size_t tiku_kits_ml_model_ready_size(const tiku_kits_ml_model_t *model);
+
+/**
+ * @brief Check a model's weights and scales once and prepare its layers.
+ * @param ready   Set on success; it points at the model and at @p memory, which
+ *                must not change, nor the model's parameters, while it is used.
+ * @param memory  tiku_kits_ml_model_ready_size() bytes, aligned as an int64_t.
+ * @return Dense status.  A layer that some input could overflow is not an error:
+ *         it keeps its checks, and tiku_kits_ml_model_run() may report it.
+ */
+tiku_kits_ml_dense_status_t tiku_kits_ml_model_prepare(tiku_kits_ml_model_ready_t *ready,
+    const tiku_kits_ml_model_t *model, void *memory, size_t memory_bytes);
+
+/**
+ * @brief Execute a prepared model: the outputs, the errors and the workspace of
+ *        tiku_kits_ml_model_s8().
+ */
+tiku_kits_ml_dense_status_t tiku_kits_ml_model_run(const tiku_kits_ml_model_ready_t *ready,
+    const int8_t *input, size_t input_bytes, int8_t *output, size_t output_capacity,
+    void *workspace, size_t workspace_bytes);
 #endif

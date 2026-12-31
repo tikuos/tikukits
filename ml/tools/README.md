@@ -19,6 +19,8 @@ Provide that many bytes, exact input bytes and enough output capacity to
 `tiku_kits_ml_model_s8`. Generated weights and metadata are immutable;
 the application decides their placement and supplies writable buffers.
 The device runs static descriptors and does not parse the input file.
+`tiku_kits_ml_model_prepare()` readies a model that runs many times
+([inference](../inference/README.md)).
 
 ## TensorFlow Lite subset
 
