@@ -35,6 +35,7 @@ models are rejected.
 | Operator | Accepted versions | Options |
 | --- | --- | --- |
 | Conv2D | 1, 3 | NHWC/OHWI, stride, dilation, SAME or VALID |
+| DepthwiseConv2D | 1, 3 | NHWC/1HWO, any depth multiplier, stride, dilation, SAME or VALID |
 | FullyConnected | 1, 4, 9, 12 | Default weights format, flattened batch one |
 | MaxPool2D, AveragePool2D | 1, 2 | SAME or VALID, unchanged quantization |
 | Reshape | 1 | Constant shape or options, unchanged element count |
@@ -58,11 +59,12 @@ rejected. Shapes and quantization connections are derived in layer order.
 | --- | --- | --- |
 | `dense` | `outputs`, `weights`, `multiplier`, `shift`, `output_zero_point` | `bias`, `activation` |
 | `conv2d` | `kernel`, `channels`, `weights`, `multiplier`, `shift`, `output_zero_point` | `bias`, `stride`, `dilation`, `padding`, `activation` |
+| `depthwise_conv2d` | as `conv2d`; `channels` is a multiple of the input's | as `conv2d` |
 | `max_pool2d`, `average_pool2d` | `kernel` | `stride`, `dilation`, `padding`, `activation` |
 | `reshape` | `shape` | none |
 
 Weights are flat output-major arrays (OHWI for convolution), containing
--127 through 127. Bias is null/absent or one int32 per output channel.
+-127 through 127; those of a depthwise layer have the output last (HWO). Bias is null/absent or one int32 per output channel.
 `multiplier` contains nonnegative Q31 integers; `shift` contains exponents
 in -31 through 30. Both arrays have one entry or one per output channel.
 `kernel`, `stride` and `dilation` are `[height,width]`; default stride and

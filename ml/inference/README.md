@@ -55,8 +55,8 @@ check so that workspace writes occur before a later layer rejects them.
 
 ## Mixed models and model files
 
-`tiku_kits_ml_model_s8` accepts a sequential list of dense, Conv2D, max/average
-pooling and reshape descriptors. Image tensors use NHWC layout, batch one.
+`tiku_kits_ml_model_s8` accepts a sequential list of dense, Conv2D, depthwise
+convolution, max/average pooling and reshape descriptors. Image tensors use NHWC layout, batch one.
 Each layer checks its input shape and zero point against the previous
 output. Dense flattens its input; reshape preserves element count and
 quantization. The workspace query reserves two largest-output buffers
@@ -79,8 +79,8 @@ if (tiku_kits_ml_model_prepare(&ready, &model, memory, sizeof(memory)) == 0) {
 ```
 
 `tiku_kits_ml_model_prepare()` checks the model's shapes, weights and scales
-and keeps what each dense and convolution layer needs, about 130 bytes a layer
-and four for each output channel. `tiku_kits_ml_model_run()` takes the same
+and keeps what each dense, convolution and depthwise layer needs, about 130
+bytes a layer and four for each output channel. `tiku_kits_ml_model_run()` takes the same
 workspace as `tiku_kits_ml_model_s8()` and gives the same outputs and errors.
 The model and the memory must not change in between.
 
@@ -91,19 +91,27 @@ rows stay on it.
 On the TikuComputer-Apollo's Apollo510 at 96 MHz a network with a 28 by 28
 input, two 3 by 3 convolutions of 8 and 16 filters, two poolings and a dense
 layer of 10 outputs takes 3.37 ms and 66 µJ prepared, 3.55 ms and 69 µJ
-unprepared, and 41 ms and 692 µJ in C.
+unprepared, and 41 ms and 692 µJ in C. A keyword network of 2.7 million
+products (49 by 10 input, a 10 by 4 convolution, four pairs of a depthwise and
+a 1 by 1 convolution with 64 channels, an average and 12 outputs) takes
+20.1 ms and 446 µJ prepared, 22.1 ms and 477 µJ unprepared, and 337 ms and
+5.67 mJ in C, with 24 KB of workspace and 3.8 KB of prepared layers.
+
+A depthwise layer that some input could overflow is refused at each run with
+the range status, prepared or not.
 
 The offline [model converter](../tools/README.md) imports quantized
 TensorFlow Lite models and versioned JSON into these static C descriptors.
 It rejects unsupported operators, branching graphs, dynamic shapes,
 asymmetric weights and incompatible quantization. Parsing and model
 conversion run on the computer; device execution requires no heap or
-FlatBuffer parser. Neither runtime executes ONNX, attention, depthwise
-convolution, softmax or recurrent graphs.
+FlatBuffer parser. Neither runtime executes ONNX, attention, softmax,
+recurrent graphs or graphs with branches.
 
 `ml-cnn` runs an imported Conv2D → average pool → reshape → dense model
 whose output is `13`, a generated per-channel model, both prepared as well,
 padding and negative tie fixtures, scratch rejection and future-parameter
-protection. Host tests compile and execute 120 generated models, prepared and
-not, against exact rational expectations and check malformed imports. Their mutations must fail the
+protection. Host tests compile and execute 240 generated models, half of them
+with a depthwise layer, prepared and not, against exact rational expectations
+and check malformed imports. Their mutations must fail the
 padding, pooling and future-parameter regression inputs.

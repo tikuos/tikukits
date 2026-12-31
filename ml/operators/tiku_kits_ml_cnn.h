@@ -12,11 +12,13 @@
 #ifndef TIKU_KITS_ML_CNN_H_
 #define TIKU_KITS_ML_CNN_H_
 #include <kernel/compute/nn/tiku_nn_conv.h>
+#include <kernel/compute/nn/tiku_nn_depthwise.h>
 #include "tiku_kits_ml_dense.h"
 
 typedef tiku_nn_shape_t tiku_kits_ml_shape_t;
 typedef tiku_nn_window_t tiku_kits_ml_window_t;
 typedef tiku_nn_conv2d_t tiku_kits_ml_conv2d_t;
+typedef tiku_nn_depthwise_t tiku_kits_ml_depthwise_t;
 typedef tiku_nn_pool_kind_t tiku_kits_ml_pool_kind_t;
 typedef tiku_nn_pool2d_t tiku_kits_ml_pool2d_t;
 #define TIKU_KITS_ML_POOL_MAX     TIKU_NN_POOL_MAX

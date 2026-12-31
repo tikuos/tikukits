@@ -61,6 +61,7 @@ def normalize(model):
         spatial = {"kernel", "stride", "dilation", "padding"}
         allowed = {"dense": common | weighted | {"outputs"},
                    "conv2d": common | weighted | spatial | {"channels"},
+                   "depthwise_conv2d": common | weighted | spatial | {"channels"},
                    "max_pool2d": common | spatial, "average_pool2d": common | spatial,
                    "reshape": {"op", "shape"}}
         require(op in allowed, f"unsupported layer {index}: {op}")
@@ -89,9 +90,10 @@ def normalize(model):
                             first = max(0, (-start+dil-1)//dil)
                             last = min(k-1, (length-1-start)//dil)
                             require(first <= last, "pool window contains no input samples")
-            if op in ("dense", "conv2d"):
+            if op in ("dense", "conv2d", "depthwise_conv2d"):
                 channels = integer(source["outputs" if op == "dense" else "channels"], 1, 65535, "output channels")
-                inputs = math.prod(current) if op == "dense" else kh*kw*current[2]
+                require(op != "depthwise_conv2d" or channels % current[2] == 0, "depthwise channels are no multiple of the input's")
+                inputs = math.prod(current) if op == "dense" else kh*kw*(current[2] if op == "conv2d" else 1)
                 require(inputs <= 0xffffffff, "row exceeds 32-bit element count")
                 layer["weights"] = vector(source["weights"], channels*inputs, -127, 127, "weights")
                 if source.get("bias") is not None:
@@ -124,12 +126,14 @@ def emit_c(model, symbol):
     for index, layer in enumerate(m["layers"]):
         prefix = f"{symbol}_{index}"
         op = layer["op"]
-        if op in ("dense", "conv2d"):
+        if op in ("dense", "conv2d", "depthwise_conv2d"):
+            # A row of weights is an output's, or in a depthwise layer a window cell's.
+            stride = layer["outputs"] if op == "depthwise_conv2d" else layer["inputs"]
             for name, ctype in (("weights", "int8_t"), ("bias", "int32_t"), ("multiplier", "int32_t"), ("shift", "int8_t")):
                 if layer[name] is not None:
                     lines.append(f"static _Alignas(16) const {ctype} {prefix}_{name}[] = {brace(layer[name])};")
             bias = f"{prefix}_bias" if layer["bias"] is not None else "NULL"
-            dense = "{" + f'{layer["inputs"]},{layer["outputs"]},{layer["inputs"]},{prefix}_weights,{bias},{prefix}_multiplier,{prefix}_shift,{len(layer["shift"])},{layer["input_zero_point"]},{layer["output_zero_point"]},{layer["activation"][0]},{layer["activation"][1]}' + "}"
+            dense = "{" + f'{layer["inputs"]},{layer["outputs"]},{stride},{prefix}_weights,{bias},{prefix}_multiplier,{prefix}_shift,{len(layer["shift"])},{layer["input_zero_point"]},{layer["output_zero_point"]},{layer["activation"][0]},{layer["activation"][1]}' + "}"
         if op == "reshape":
             kind, field, value = "RESHAPE", "reshape", brace(layer["shape"])
         elif op == "dense":
@@ -138,6 +142,8 @@ def emit_c(model, symbol):
             window = brace(layer["kernel"]+layer["stride"]+layer["dilation"]+layer["padding"])
             if op == "conv2d":
                 kind, field, tail = "CONV2D", "conv", dense
+            elif op == "depthwise_conv2d":
+                kind, field, tail = "DEPTHWISE", "depthwise", dense
             else:
                 kind, field = "POOL2D", "pool"
                 tail = f'TIKU_KITS_ML_POOL_{"MAX" if op == "max_pool2d" else "AVERAGE"},{layer["input_zero_point"]},{layer["activation"][0]},{layer["activation"][1]}'
@@ -236,7 +242,7 @@ def read_tflite(data):
         opcode = model.OperatorCodes(operator.OpcodeIndex())
         code = max(opcode.BuiltinCode(), opcode.DeprecatedBuiltinCode())
         # These versions share the int8 tensor and option fields consumed below.
-        versions = {tf.BuiltinOperator.CONV_2D: (1, 3), tf.BuiltinOperator.FULLY_CONNECTED: (1, 4, 9, 12), tf.BuiltinOperator.MAX_POOL_2D: (1, 2), tf.BuiltinOperator.AVERAGE_POOL_2D: (1, 2), tf.BuiltinOperator.RESHAPE: (1,)}
+        versions = {tf.BuiltinOperator.CONV_2D: (1, 3), tf.BuiltinOperator.DEPTHWISE_CONV_2D: (1, 3), tf.BuiltinOperator.FULLY_CONNECTED: (1, 4, 9, 12), tf.BuiltinOperator.MAX_POOL_2D: (1, 2), tf.BuiltinOperator.AVERAGE_POOL_2D: (1, 2), tf.BuiltinOperator.RESHAPE: (1,)}
         require(code in versions and opcode.Version() in versions[code], f"unsupported opcode/version {code}/{opcode.Version()}")
         output_index = int(operator.Outputs(0))
         require(output_index not in written, "tensor written twice or in-place graph")
@@ -244,7 +250,7 @@ def read_tflite(data):
         require(out.Buffer() == 0, "operator output cannot be constant")
         oq, oz, _ = quant(out, True)
         inshape, outshape = image(dims), image(outdims)
-        names = {tf.BuiltinOperator.CONV_2D: "Conv2DOptions", tf.BuiltinOperator.FULLY_CONNECTED: "FullyConnectedOptions", tf.BuiltinOperator.MAX_POOL_2D: "Pool2DOptions", tf.BuiltinOperator.AVERAGE_POOL_2D: "Pool2DOptions", tf.BuiltinOperator.RESHAPE: "ReshapeOptions"}
+        names = {tf.BuiltinOperator.CONV_2D: "Conv2DOptions", tf.BuiltinOperator.DEPTHWISE_CONV_2D: "DepthwiseConv2DOptions", tf.BuiltinOperator.FULLY_CONNECTED: "FullyConnectedOptions", tf.BuiltinOperator.MAX_POOL_2D: "Pool2DOptions", tf.BuiltinOperator.AVERAGE_POOL_2D: "Pool2DOptions", tf.BuiltinOperator.RESHAPE: "ReshapeOptions"}
         name = names[code]
         require(operator.BuiltinOptionsType() == getattr(tf.BuiltinOptions, name), "opcode/options mismatch")
         table = operator.BuiltinOptions()
@@ -264,21 +270,24 @@ def read_tflite(data):
             layer = {"op": "reshape", "shape": outshape}
         else:
             layer = {"activation": activation(options.FusedActivationFunction(), oq[0], oz[0])}
-            weighted = code in (tf.BuiltinOperator.CONV_2D, tf.BuiltinOperator.FULLY_CONNECTED)
-            if weighted:
-                require(options.QuantizedBiasType() in (0, tf.TensorType.INT32), "unsupported quantized bias type")
+            depthwise = code == tf.BuiltinOperator.DEPTHWISE_CONV_2D
+            if depthwise or code in (tf.BuiltinOperator.CONV_2D, tf.BuiltinOperator.FULLY_CONNECTED):
+                require(depthwise or options.QuantizedBiasType() in (0, tf.TensorType.INT32), "unsupported quantized bias type")
                 require(operator.InputsLength() in (2, 3), "weighted operator input count")
                 wt, wd = tensor(operator.Inputs(1))
                 require(wt.Type() == tf.TensorType.INT8, "weights must be int8")
                 wq, wz, axis = quant(wt)
-                require(all(x == 0 for x in wz) and len(wq) in (1, wd[0]) and (len(wq) == 1 or axis == 0), "weights require symmetric output-channel quantization")
+                # Filters are OHWI; a depthwise one is 1HWO.
+                outputs_axis = len(wd)-1 if depthwise else 0
+                outputs = wd[outputs_axis]
+                require(all(x == 0 for x in wz) and len(wq) in (1, outputs) and (len(wq) == 1 or axis == outputs_axis), "weights require symmetric output-channel quantization")
                 layer["weights"] = constant(wt, math.prod(wd), "b")
                 if operator.InputsLength() == 3 and operator.Inputs(2) >= 0:
                     bt, bd = tensor(operator.Inputs(2))
-                    require(bt.Type() == tf.TensorType.INT32 and bd == [wd[0]], "bias must be one int32 per output")
+                    require(bt.Type() == tf.TensorType.INT32 and bd == [outputs], "bias must be one int32 per output")
                     bq, bz, _ = quant(bt)
                     require(len(bq) == len(wq) and all(x == 0 for x in bz) and all(math.isclose(a, iq[0]*b, rel_tol=1e-5) for a, b in zip(bq, wq)), "bias quantization differs from input times weight scale")
-                    layer["bias"] = constant(bt, wd[0], "i")
+                    layer["bias"] = constant(bt, outputs, "i")
                 scales = [quant_multiplier(iq[0]*x/oq[0]) for x in wq]
                 layer.update(multiplier=[x[0] for x in scales], shift=[x[1] for x in scales], output_zero_point=oz[0])
             if code == tf.BuiltinOperator.FULLY_CONNECTED:
@@ -292,6 +301,11 @@ def read_tflite(data):
                     kernel = wd[1:3]
                     dilation = [options.DilationHFactor(), options.DilationWFactor()]
                     layer.update(op="conv2d", channels=wd[0])
+                elif depthwise:
+                    require(len(wd) == 4 and wd[0] == 1 and wd[3] == outshape[2] and options.DepthMultiplier() * inshape[2] == wd[3], "1HWO filter geometry mismatch")
+                    kernel = wd[1:3]
+                    dilation = [options.DilationHFactor(), options.DilationWFactor()]
+                    layer.update(op="depthwise_conv2d", channels=wd[3])
                 else:
                     require(operator.InputsLength() == 1 and iq == oq and iz == oz and inshape[2] == outshape[2], "pooling requires unchanged scale, zero point and channels")
                     kernel, dilation = [options.FilterHeight(), options.FilterWidth()], [1, 1]

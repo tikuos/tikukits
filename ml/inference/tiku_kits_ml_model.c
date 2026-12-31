@@ -66,6 +66,13 @@ static model_layout_t layout(const tiku_kits_ml_model_t *model)
             rows = &l->op.conv.rows;
             if (!scratch) { return none; }
             break;
+        case TIKU_KITS_ML_LAYER_DEPTHWISE:
+            if (!same_shape(shape,l->op.depthwise.input)) { return none; }
+            shape = tiku_nn_depthwise_shape(&l->op.depthwise);
+            scratch = tiku_nn_depthwise_scratch_size(&l->op.depthwise);
+            rows = &l->op.depthwise.rows;
+            if (!scratch) { return none; }
+            break;
         case TIKU_KITS_ML_LAYER_POOL2D:
             if (!same_shape(shape,l->op.pool.input) || zero != l->op.pool.zero_point) { return none; }
             shape = tiku_kits_ml_pool2d_shape(&l->op.pool);
@@ -111,14 +118,16 @@ typedef struct {
     union {
         tiku_nn_dense_ready_t dense;
         tiku_nn_conv2d_ready_t conv;
+        tiku_nn_depthwise_ready_t depthwise;
     } op;
 } ready_layer_t;
 
-/** @brief The dense rows of a layer, or null for one without weights. */
+/** @brief The weights and scales of a layer, or null for one without weights. */
 static const tiku_kits_ml_dense_t *rows_of(const tiku_kits_ml_layer_t *l)
 {
     return l->kind == TIKU_KITS_ML_LAYER_DENSE ? &l->op.dense :
-           l->kind == TIKU_KITS_ML_LAYER_CONV2D ? &l->op.conv.rows : NULL;
+           l->kind == TIKU_KITS_ML_LAYER_CONV2D ? &l->op.conv.rows :
+           l->kind == TIKU_KITS_ML_LAYER_DEPTHWISE ? &l->op.depthwise.rows : NULL;
 }
 
 /** @brief Protect a model, its layers and their parameters from two write spans. */
@@ -133,7 +142,9 @@ static tiku_kits_ml_dense_status_t protect_model(const tiku_kits_ml_model_t *m,
     }
     for (i = 0; !rc && i < m->count; ++i) {
         const tiku_kits_ml_dense_t *rows = rows_of(&m->layers[i]);
-        if (rows != NULL) { rc = tiku_nn_protect_rows(rows,out,on,work,wn); }
+        if (rows == NULL) { continue; }
+        rc = m->layers[i].kind == TIKU_KITS_ML_LAYER_DEPTHWISE ?
+             tiku_nn_protect_cells(rows,out,on,work,wn) : tiku_nn_protect_rows(rows,out,on,work,wn);
     }
     return rc;
 }
@@ -157,6 +168,11 @@ static tiku_kits_ml_dense_status_t run_layer(const tiku_kits_ml_layer_t *l,
         }
         *bytes = tiku_nn_shape_size(tiku_nn_conv2d_shape(&l->op.conv));
         return tiku_nn_conv2d_s8(&l->op.conv,in,supplied,out,span,scratch,scratch_bytes);
+    case TIKU_KITS_ML_LAYER_DEPTHWISE:
+        *bytes = tiku_nn_shape_size(tiku_nn_depthwise_shape(&l->op.depthwise));
+        return r != NULL && r->kept ?
+               tiku_nn_depthwise_run(&r->op.depthwise,in,supplied,out,span,scratch,scratch_bytes) :
+               tiku_nn_depthwise_s8(&l->op.depthwise,in,supplied,out,span,scratch,scratch_bytes);
     case TIKU_KITS_ML_LAYER_POOL2D:
         *bytes = tiku_nn_shape_size(tiku_nn_pool2d_shape(&l->op.pool));
         return tiku_nn_pool2d_s8(&l->op.pool,in,supplied,out,span);
@@ -248,11 +264,13 @@ tiku_kits_ml_dense_status_t tiku_kits_ml_model_prepare(tiku_kits_ml_model_ready_
         if (rows == NULL) { continue; }
         if (l->kind == TIKU_KITS_ML_LAYER_CONV2D) {
             rc = tiku_nn_conv2d_prepare(&layers[i].op.conv,&l->op.conv,constants,rows->outputs);
+        } else if (l->kind == TIKU_KITS_ML_LAYER_DEPTHWISE) {
+            rc = tiku_nn_depthwise_prepare(&layers[i].op.depthwise,&l->op.depthwise,constants,rows->outputs);
         } else {
             rc = tiku_nn_dense_prepare(&layers[i].op.dense,rows,constants,rows->outputs);
         }
         if (rc && rc != TIKU_KITS_ML_DENSE_ERR_RANGE) { return rc; }
-        layers[i].kept = !rc && (l->kind == TIKU_KITS_ML_LAYER_CONV2D || !VENDOR_DENSE);
+        layers[i].kept = !rc && (l->kind != TIKU_KITS_ML_LAYER_DENSE || !VENDOR_DENSE);
         constants += rows->outputs;
     }
     *ready = (tiku_kits_ml_model_ready_t){model,memory,need,plan.output,plan.span,plan.scratch,plan.bytes};
