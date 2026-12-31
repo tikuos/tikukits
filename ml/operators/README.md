@@ -30,6 +30,12 @@ arrays and output. Output is also disjoint from readable operands.
 The caller supplies valid memory for every declared extent. The operator
 checks representable spans and natural alignment, not allocation ownership.
 
+The rows are one call of the kernel's compute service,
+`tiku_compute_layer_s8()`, which names the first row it refuses; the layer
+turns that into the error. On the Apollo510 at 96 MHz a layer of 256 inputs
+and 64 outputs takes 89 µs with Helium and 2,453 µs with reference C, and
+one of 32 inputs and 16 outputs 14.1 µs and 191 µs.
+
 Output is published after every row succeeds. Invalid parameters,
 overlapping buffers, insufficient scratch or an out-of-range accumulator
 leave output unchanged; scratch can change on failure. Calls are

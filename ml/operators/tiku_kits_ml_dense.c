@@ -12,17 +12,22 @@
 #include "tiku_kits_ml_dense.h"
 #include "tiku_kits_ml_dense_backend.h"
 #include <kernel/compute/tiku_compute_row.h>
+#include <string.h>
 
-/** @brief Check readable or writable span representation and natural alignment. */
-static int valid_span(const void *ptr, uint64_t bytes, uintptr_t alignment)
+/* Inlined at -Os too, where the calls take longer than the tests in them. */
+#define CHECK_INLINE static inline __attribute__((always_inline))
+
+/** @brief Check readable or writable span representation and natural alignment;
+ *         the alignment is a power of two. */
+CHECK_INLINE int valid_span(const void *ptr, uint64_t bytes, uintptr_t alignment)
 {
     uintptr_t base = (uintptr_t)ptr;
-    return ptr != NULL && base % alignment == 0 && bytes <= SIZE_MAX &&
-           bytes <= UINTPTR_MAX && bytes <= UINTPTR_MAX - base;
+    return ptr != NULL && (base & (alignment - 1U)) == 0 && bytes <= SIZE_MAX &&
+           bytes <= UINTPTR_MAX - base;
 }
 
 /** @brief Test overlap of validated spans. */
-static int overlaps(const void *a, uint64_t an, const void *b, uint64_t bn)
+CHECK_INLINE int overlaps(const void *a, uint64_t an, const void *b, uint64_t bn)
 {
     uintptr_t ap = (uintptr_t)a, bp = (uintptr_t)b;
     return ap < bp + (uintptr_t)bn && bp < ap + (uintptr_t)an;
@@ -41,25 +46,60 @@ static tiku_kits_ml_dense_status_t readable(const void *ptr, uint64_t bytes,
     return TIKU_KITS_ML_DENSE_OK;
 }
 
-/** @brief Double rounding: high multiply toward positive ties, divide away at ties. */
-static int32_t requantize(int32_t value, int32_t multiplier, int8_t shift)
+#if TIKU_KITS_ML_CMSIS_NN || TIKU_KITS_ML_ESP_NN
+#if TIKU_KITS_ML_ESP_NN
+#define VENDOR_ROW tiku_kits_ml_esp_row
+#else
+#define VENDOR_ROW tiku_kits_ml_cmsis_row
+#endif
+/** @brief Compute row @p r with the vendor library; 0 when it does not take
+ *         the row, an invalid one included.  Its accumulators are int32, so the
+ *         largest sum the weights can make has to fit. */
+static int vendor_row(const tiku_kits_ml_dense_t *m, uint32_t r,
+                      const int8_t *input, int8_t *output)
 {
-    int64_t wide = value;
-    int64_t product;
-    int64_t scaled;
-    if (shift > 0) {
-        wide *= INT64_C(1) << shift;
+    const int8_t *weights = m->weights + (size_t)r * m->stride;
+    const uint32_t q = m->quant_count == 1 ? 0 : r;
+    const int32_t bias = m->bias != NULL ? m->bias[r] : 0;
+    int64_t zero = m->input_zero_point < 0 ? -m->input_zero_point :
+                   m->input_zero_point;
+    int64_t largest = bias < 0 ? -(int64_t)bias : bias;
+    int64_t limit = INT32_MAX - 128;
+    int64_t sum = 0;
+    uint32_t i;
+    if (m->multiplier[q] < 0 || m->shift[q] < -31 || m->shift[q] > 30) {
+        return 0;
     }
-    product = wide * multiplier + (INT64_C(1) << 30);
-    scaled = product >= 0 ? product / (INT64_C(1) << 31) :
-             -((-product + (INT64_C(1) << 31) - 1) / (INT64_C(1) << 31));
-    if (shift < 0) {
-        unsigned int right = (unsigned int)(-(int)shift);
-        int64_t magnitude = scaled < 0 ? -scaled : scaled;
-        magnitude = (magnitude + (INT64_C(1) << (right - 1U))) >> right;
-        scaled = scaled < 0 ? -magnitude : magnitude;
+    for (i = 0; i < m->inputs; ++i) {
+        if (weights[i] == INT8_MIN) {
+            return 0;
+        }
+        sum += weights[i];
+        largest += (weights[i] < 0 ? -weights[i] : weights[i]) * (128 + zero);
     }
-    return (int32_t)scaled;
+    if (m->shift[q] > 0) {
+        limit >>= m->shift[q];
+    }
+    return largest <= limit && VENDOR_ROW(m, weights, input, bias, sum, q, output);
+}
+#endif
+
+/** @brief What stopped the service at row @p r: its scale or a weight of -128,
+ *         else a sum that does not fit an int32_t. */
+static tiku_kits_ml_dense_status_t refused(const tiku_kits_ml_dense_t *m, uint32_t r)
+{
+    const uint32_t q = m->quant_count == 1 ? 0 : r;
+    const int8_t *weights = m->weights + (size_t)r * m->stride;
+    uint32_t i;
+    if (tiku_compute_layer_largest(m->multiplier[q], m->shift[q]) < 0) {
+        return TIKU_KITS_ML_DENSE_ERR_PARAM;
+    }
+    for (i = 0; i < m->inputs; ++i) {
+        if (weights[i] == INT8_MIN) {
+            return TIKU_KITS_ML_DENSE_ERR_PARAM;
+        }
+    }
+    return TIKU_KITS_ML_DENSE_ERR_RANGE;
 }
 
 size_t tiku_kits_ml_dense_scratch_size(const tiku_kits_ml_dense_t *model)
@@ -82,7 +122,9 @@ tiku_kits_ml_dense_status_t tiku_kits_ml_dense_s8(
     tiku_kits_ml_dense_t m;
     tiku_kits_ml_dense_status_t status;
     uint64_t weight_bytes;
+    tiku_compute_layer_s8_t layer;
     uint32_t r;
+    uint32_t end;
     int run;
     int8_t *staged = scratch;
     if (!valid_span(model, sizeof(*model), _Alignof(tiku_kits_ml_dense_t))) {
@@ -120,75 +162,27 @@ tiku_kits_ml_dense_status_t tiku_kits_ml_dense_s8(
         CHECK_READ(m.bias, (uint64_t)m.outputs * sizeof(int32_t), _Alignof(int32_t));
     }
 #undef CHECK_READ
+    layer = (tiku_compute_layer_s8_t){
+        .weights = m.weights, .stride = m.stride, .inputs = m.inputs,
+        .bias = m.bias, .input_offset = -m.input_zero_point,
+        .multiplier = m.multiplier, .shift = m.shift, .each = m.quant_count != 1,
+        .output_offset = m.output_zero_point,
+        .min = m.activation_min, .max = m.activation_max
+    };
     run = tiku_compute_rows_begin();
-    for (r = 0; r < m.outputs; ++r) {
-        uint32_t q = m.quant_count == 1 ? 0 : r;
-        const int8_t *weights = m.weights + (size_t)r * m.stride;
-        int64_t acc;
-        int64_t weight_sum = 0;
+    for (r = 0; r < m.outputs; r = end) {
+        end = m.outputs;
 #if TIKU_KITS_ML_CMSIS_NN || TIKU_KITS_ML_ESP_NN
-        int64_t abs_sum = 0;
+        end = r + 1;
+        if (vendor_row(&m, r, input, &staged[r])) {
+            continue;
+        }
 #endif
-        int64_t shifted;
-        int64_t value;
-        uint32_t i;
-        if (m.multiplier[q] < 0 || m.shift[q] < -31 || m.shift[q] > 30) {
-            return TIKU_KITS_ML_DENSE_ERR_PARAM;
+        r = tiku_compute_layer_s8(run, &layer, input, staged, r, end);
+        if (r != end) {
+            return refused(&m, r);
         }
-        for (i = 0; i < m.inputs; ++i) {
-            if (weights[i] == INT8_MIN) {
-                return TIKU_KITS_ML_DENSE_ERR_PARAM;
-            }
-            weight_sum += weights[i];
-#if TIKU_KITS_ML_CMSIS_NN || TIKU_KITS_ML_ESP_NN
-            abs_sum += weights[i] < 0 ? -(int32_t)weights[i] : weights[i];
-#endif
-        }
-#if TIKU_KITS_ML_CMSIS_NN || TIKU_KITS_ML_ESP_NN
-        {
-            int32_t bias = m.bias != NULL ? m.bias[r] : 0;
-            int64_t bias_abs = bias < 0 ? -(int64_t)bias : bias;
-            int64_t bound = bias_abs + abs_sum * (128 + (m.input_zero_point < 0 ?
-                                            -m.input_zero_point : m.input_zero_point));
-            int64_t limit = INT32_MAX - 128;
-            if (m.shift[q] > 0) {
-                limit >>= m.shift[q];
-            }
-#if TIKU_KITS_ML_ESP_NN
-#define VENDOR_ROW tiku_kits_ml_esp_row
-#else
-#define VENDOR_ROW tiku_kits_ml_cmsis_row
-#endif
-            if (bound <= limit && VENDOR_ROW(&m, weights, input,
-                    bias, weight_sum, q, &staged[r])) {
-                continue;
-            }
-        }
-#undef VENDOR_ROW
-#endif
-        acc = tiku_compute_row_dot_s8(run, weights, input, m.inputs);
-        acc -= (int64_t)m.input_zero_point * weight_sum;
-        if (m.bias != NULL) {
-            acc += m.bias[r];
-        }
-        if (acc < INT32_MIN || acc > INT32_MAX) {
-            return TIKU_KITS_ML_DENSE_ERR_RANGE;
-        }
-        shifted = acc;
-        if (m.shift[q] > 0) {
-            shifted *= INT64_C(1) << m.shift[q];
-        }
-        if (shifted < INT32_MIN || shifted > INT32_MAX) {
-            return TIKU_KITS_ML_DENSE_ERR_RANGE;
-        }
-        value = (int64_t)requantize((int32_t)acc, m.multiplier[q], m.shift[q]) +
-                m.output_zero_point;
-        value = value < m.activation_min ? m.activation_min : value;
-        value = value > m.activation_max ? m.activation_max : value;
-        staged[r] = (int8_t)value;
     }
-    for (r = 0; r < m.outputs; ++r) {
-        output[r] = staged[r];
-    }
+    memcpy(output, staged, m.outputs);
     return TIKU_KITS_ML_DENSE_OK;
 }
