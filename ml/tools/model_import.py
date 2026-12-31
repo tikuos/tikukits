@@ -9,13 +9,17 @@
 # model_import.py - validate model files and emit static quantized descriptors.
 #
 # SPDX-License-Identifier: Apache-2.0
-"""Compile sequential int8 JSON or TensorFlow Lite models into static C metadata."""
+"""Compile int8 JSON or TensorFlow Lite models into static C metadata."""
 import argparse
 import json
 import math
 from pathlib import Path
 import re
 import struct
+
+
+# The tensors a run holds at a time, TIKU_KITS_ML_MODEL_HELD in the runtime.
+HELD = 8
 
 
 class ModelError(ValueError):
@@ -43,6 +47,26 @@ def shape(value):
     return result
 
 
+def check_uses(layers):
+    """Every output but the last is read, and a run has a place for each it holds."""
+    def held(tensor):
+        while tensor and layers[tensor-1]["op"] == "reshape":
+            tensor = layers[tensor-1]["input"]+1
+        return tensor
+
+    last = {held(len(layers)): len(layers)}
+    for index in range(len(layers)-1, -1, -1):
+        layer = layers[index]
+        if layer["op"] != "reshape":
+            for tensor in [layer["input"]] + ([layer["other"]] if layer["op"] == "add" else []):
+                last.setdefault(held(tensor+1), index)
+    for index, layer in enumerate(layers):
+        if layer["op"] != "reshape":
+            require(index+1 in last, f"nothing reads the output of layer {index}")
+            live = [t for t in last if 0 < t <= index+1 and last[t] >= index+(t <= index and layer["op"] == "add")]
+            require(len(live) <= HELD, f"layer {index} needs more than {HELD} tensors held")
+
+
 def normalize(model):
     """Validate JSON metadata and derive the input and output geometry of each layer."""
     require(isinstance(model, dict), "model must be an object")
@@ -50,23 +74,28 @@ def normalize(model):
     integer(model.get("version"), 1, 1, "model version")
     current = shape(model["input_shape"])
     zero = integer(model["input_zero_point"], -128, 127, "input zero point")
+    tensors = [(current, zero)]         # the input, then each layer's output
     layers = model["layers"]
     require(isinstance(layers, list) and 0 < len(layers) <= 0xffffffff, "empty or oversized layer list")
     result = {"version": 1, "input_shape": current, "input_zero_point": zero, "layers": []}
     for index, source in enumerate(layers):
         require(isinstance(source, dict), f"layer {index} must be an object")
         op = source.get("op")
-        common = {"op", "activation"}
+        common = {"op", "input", "activation"}
         weighted = {"weights", "bias", "multiplier", "shift", "output_zero_point"}
         spatial = {"kernel", "stride", "dilation", "padding"}
         allowed = {"dense": common | weighted | {"outputs"},
                    "conv2d": common | weighted | spatial | {"channels"},
                    "depthwise_conv2d": common | weighted | spatial | {"channels"},
                    "max_pool2d": common | spatial, "average_pool2d": common | spatial,
-                   "reshape": {"op", "shape"}}
+                   "add": common | {"other", "left_shift", "multiplier", "shift", "output_zero_point"},
+                   "reshape": {"op", "input", "shape"}}
         require(op in allowed, f"unsupported layer {index}: {op}")
         require(set(source) <= allowed[op], f"unknown field in layer {index}")
-        layer = dict(source, input_shape=current, input_zero_point=zero)
+        # -1 is the model's input, and other numbers are earlier layers.
+        layer = dict(source, input=integer(source.get("input", index-1), -1, index-1, "input layer"))
+        current, zero = tensors[layer["input"]+1]
+        layer.update(input_shape=current, input_zero_point=zero)
         if op == "reshape":
             output = shape(source["shape"])
             require(math.prod(output) == math.prod(current), "reshape changes element count")
@@ -74,7 +103,15 @@ def normalize(model):
             act = vector(source.get("activation", [-128, 127]), 2, -128, 127, "activation")
             require(act[0] <= act[1], "reversed activation range")
             layer["activation"] = act
-            if op != "dense":
+            if op == "add":
+                layer["other"] = integer(source["other"], -1, index-1, "other layer")
+                output, layer["other_zero_point"] = tensors[layer["other"]+1]
+                require(output == current, "add takes two tensors of one shape")
+                layer["left_shift"] = integer(source.get("left_shift", 20), 0, 22, "left shift")
+                layer["multiplier"] = vector(source["multiplier"], 3, 0, (1 << 31)-1, "multiplier")
+                layer["shift"] = vector(source["shift"], 3, -31, 0, "shift")
+                zero = integer(source["output_zero_point"], -128, 127, "output zero point")
+            elif op != "dense":
                 kh, kw = layer["kernel"] = vector(source["kernel"], 2, 1, 65535, "kernel")
                 sh, sw = layer["stride"] = vector(source.get("stride", [1, 1]), 2, 1, 65535, "stride")
                 dh, dw = layer["dilation"] = vector(source.get("dilation", [1, 1]), 2, 1, 65535, "dilation")
@@ -109,7 +146,8 @@ def normalize(model):
                 output = [1, 1, channels] if op == "dense" else [output[0], output[1], channels]
         layer["output_shape"] = output
         result["layers"].append(layer)
-        current = output
+        tensors.append((output, zero))
+    check_uses(result["layers"])
     return result
 
 
@@ -123,6 +161,7 @@ def emit_c(model, symbol):
              '#include <tikukits/ml/inference/tiku_kits_ml_model.h>']
     entries = []
     brace = lambda values: "{" + ",".join(map(str, values)) + "}"
+    where = lambda layer: "TIKU_KITS_ML_INPUT" if layer < 0 else f"TIKU_KITS_ML_OUTPUT({layer})"
     for index, layer in enumerate(m["layers"]):
         prefix = f"{symbol}_{index}"
         op = layer["op"]
@@ -136,6 +175,11 @@ def emit_c(model, symbol):
             dense = "{" + f'{layer["inputs"]},{layer["outputs"]},{stride},{prefix}_weights,{bias},{prefix}_multiplier,{prefix}_shift,{len(layer["shift"])},{layer["input_zero_point"]},{layer["output_zero_point"]},{layer["activation"][0]},{layer["activation"][1]}' + "}"
         if op == "reshape":
             kind, field, value = "RESHAPE", "reshape", brace(layer["shape"])
+        elif op == "add":
+            scales = list(zip([layer["input_zero_point"], layer["other_zero_point"]], layer["multiplier"], layer["shift"]))
+            rest = [layer["left_shift"], layer["multiplier"][2], layer["shift"][2], layer["output_zero_point"], *layer["activation"]]
+            kind, field = "ADD", "add"
+            value = brace([brace(layer["input_shape"]), where(layer["other"]), brace([brace(x) for x in scales]+rest)])
         elif op == "dense":
             kind, field, value = "DENSE", "dense", dense
         else:
@@ -148,7 +192,8 @@ def emit_c(model, symbol):
                 kind, field = "POOL2D", "pool"
                 tail = f'TIKU_KITS_ML_POOL_{"MAX" if op == "max_pool2d" else "AVERAGE"},{layer["input_zero_point"]},{layer["activation"][0]},{layer["activation"][1]}'
             value = "{" + brace(layer["input_shape"]) + "," + window + "," + tail + "}"
-        entries.append(f"    {{.kind=TIKU_KITS_ML_LAYER_{kind},.op.{field}={value}}}")
+        source = "" if layer["input"] == index-1 else f',.input={where(layer["input"])}'
+        entries.append(f"    {{.kind=TIKU_KITS_ML_LAYER_{kind},.op.{field}={value}{source}}}")
     lines += [f"static const tiku_kits_ml_layer_t {symbol}_layers[] = {{", ",\n".join(entries), "};",
               f"static const tiku_kits_ml_model_t {symbol} = " + "{" + brace(m["input_shape"]) + f',{m["input_zero_point"]},{symbol}_layers,{len(entries)}' + "};", "#endif", ""]
     return "\n".join(lines)
@@ -172,7 +217,7 @@ def quant_multiplier(scale):
 
 
 def read_tflite(data):
-    """Decode the static single-chain int8 subset of TensorFlow Lite schema version 3."""
+    """Decode the static int8 subset of TensorFlow Lite schema version 3."""
     import tflite as tf
     require(tf.Model.ModelBufferHasIdentifier(data, 0), "missing TFL3 identifier")
     model = tf.Model.GetRootAsModel(data, 0)
@@ -233,16 +278,19 @@ def read_tflite(data):
     iq, iz, _ = quant(inp, True)
     result = {"version": 1, "input_shape": image(dims), "input_zero_point": iz[0], "layers": []}
     require(inp.Buffer() == 0, "model input cannot be constant")
-    written = {current}
+    written = {current: -1}             # tensors, and the layers that write them
     for position in range(graph.OperatorsLength()):
         operator = graph.Operators(position)
         require(operator.CustomOptionsLength() == 0 and operator.IntermediatesLength() == 0 and operator.MutatingVariableInputsLength() == 0, "custom, intermediate or mutating operator metadata")
-        require(operator.InputsLength() >= 1 and operator.Inputs(0) == current and operator.OutputsLength() == 1, "graph must be a sequential single-input chain")
+        require(operator.InputsLength() >= 1 and operator.OutputsLength() == 1 and operator.Inputs(0) in written, "an operator takes one earlier tensor and gives one")
+        current = int(operator.Inputs(0))
+        inp, dims = tensor(current)
+        iq, iz, _ = quant(inp, True)
         require(0 <= operator.OpcodeIndex() < model.OperatorCodesLength(), "invalid opcode index")
         opcode = model.OperatorCodes(operator.OpcodeIndex())
         code = max(opcode.BuiltinCode(), opcode.DeprecatedBuiltinCode())
         # These versions share the int8 tensor and option fields consumed below.
-        versions = {tf.BuiltinOperator.CONV_2D: (1, 3), tf.BuiltinOperator.DEPTHWISE_CONV_2D: (1, 3), tf.BuiltinOperator.FULLY_CONNECTED: (1, 4, 9, 12), tf.BuiltinOperator.MAX_POOL_2D: (1, 2), tf.BuiltinOperator.AVERAGE_POOL_2D: (1, 2), tf.BuiltinOperator.RESHAPE: (1,)}
+        versions = {tf.BuiltinOperator.CONV_2D: (1, 3), tf.BuiltinOperator.DEPTHWISE_CONV_2D: (1, 3), tf.BuiltinOperator.FULLY_CONNECTED: (1, 4, 9, 12), tf.BuiltinOperator.MAX_POOL_2D: (1, 2), tf.BuiltinOperator.AVERAGE_POOL_2D: (1, 2), tf.BuiltinOperator.RESHAPE: (1,), tf.BuiltinOperator.ADD: (1, 2)}
         require(code in versions and opcode.Version() in versions[code], f"unsupported opcode/version {code}/{opcode.Version()}")
         output_index = int(operator.Outputs(0))
         require(output_index not in written, "tensor written twice or in-place graph")
@@ -250,7 +298,7 @@ def read_tflite(data):
         require(out.Buffer() == 0, "operator output cannot be constant")
         oq, oz, _ = quant(out, True)
         inshape, outshape = image(dims), image(outdims)
-        names = {tf.BuiltinOperator.CONV_2D: "Conv2DOptions", tf.BuiltinOperator.DEPTHWISE_CONV_2D: "DepthwiseConv2DOptions", tf.BuiltinOperator.FULLY_CONNECTED: "FullyConnectedOptions", tf.BuiltinOperator.MAX_POOL_2D: "Pool2DOptions", tf.BuiltinOperator.AVERAGE_POOL_2D: "Pool2DOptions", tf.BuiltinOperator.RESHAPE: "ReshapeOptions"}
+        names = {tf.BuiltinOperator.CONV_2D: "Conv2DOptions", tf.BuiltinOperator.DEPTHWISE_CONV_2D: "DepthwiseConv2DOptions", tf.BuiltinOperator.FULLY_CONNECTED: "FullyConnectedOptions", tf.BuiltinOperator.MAX_POOL_2D: "Pool2DOptions", tf.BuiltinOperator.AVERAGE_POOL_2D: "Pool2DOptions", tf.BuiltinOperator.RESHAPE: "ReshapeOptions", tf.BuiltinOperator.ADD: "AddOptions"}
         name = names[code]
         require(operator.BuiltinOptionsType() == getattr(tf.BuiltinOptions, name), "opcode/options mismatch")
         table = operator.BuiltinOptions()
@@ -268,6 +316,16 @@ def read_tflite(data):
             require(len(target) == len(outdims) and target.count(-1) <= 1 and all(a == b or a == -1 for a, b in zip(target, outdims)), "reshape options disagree with output")
             require(math.prod(dims) == math.prod(outdims), "reshape changes size")
             layer = {"op": "reshape", "shape": outshape}
+        elif code == tf.BuiltinOperator.ADD:
+            require(operator.InputsLength() == 2 and operator.Inputs(1) in written, "add takes two earlier tensors")
+            second, sdims = tensor(operator.Inputs(1))
+            sq, _, _ = quant(second, True)
+            require(sdims == dims and outdims == dims, "add takes two tensors of one shape")
+            # Both inputs at twice the larger scale and 20 bits more, as the reference kernel.
+            common = 2*max(iq[0], sq[0])
+            scales = [quant_multiplier(x) for x in (iq[0]/common, sq[0]/common, common/((1 << 20)*oq[0]))]
+            layer = {"op": "add", "other": written[int(operator.Inputs(1))], "left_shift": 20, "multiplier": [x[0] for x in scales], "shift": [x[1] for x in scales],
+                     "output_zero_point": oz[0], "activation": activation(options.FusedActivationFunction(), oq[0], oz[0])}
         else:
             layer = {"activation": activation(options.FusedActivationFunction(), oq[0], oz[0])}
             depthwise = code == tf.BuiltinOperator.DEPTHWISE_CONV_2D
@@ -324,9 +382,11 @@ def read_tflite(data):
                     require(outshape[i] == expected, "spatial output shape mismatch")
                     pads.extend([total//2, total-total//2])
                 layer.update(kernel=kernel, stride=stride, dilation=dilation, padding=pads)
+        if written[current] != position-1:
+            layer["input"] = written[current]
         result["layers"].append(layer)
-        current, inp, dims, iq, iz = output_index, out, outdims, oq, oz
-        written.add(current)
+        written[output_index] = position
+        current = output_index
     require(current == graph.Outputs(0), "final operator is not the graph output")
     normalize(result)
     return result

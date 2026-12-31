@@ -24,8 +24,8 @@ The device runs static descriptors and does not parse the input file.
 
 ## TensorFlow Lite subset
 
-The input is schema version 3 (`TFL3`), with one subgraph, one input, one
-output and a sequential operator chain. Tensors have static dimensions,
+The input is schema version 3 (`TFL3`), with one subgraph, one input and one
+output, that of the last operator. An operator reads any earlier tensor. Tensors have static dimensions,
 batch one, int8 activations, symmetric int8 weights and optional int32
 bias. Activations use per-tensor scales and zero points; weights use
 per-tensor or output-channel scales. Bias scales must equal input scale
@@ -39,12 +39,16 @@ models are rejected.
 | FullyConnected | 1, 4, 9, 12 | Default weights format, flattened batch one |
 | MaxPool2D, AveragePool2D | 1, 2 | SAME or VALID, unchanged quantization |
 | Reshape | 1 | Constant shape or options, unchanged element count |
+| Add | 1, 2 | Two earlier tensors of one shape |
 
 Fused NONE, RELU, RELU6 and RELU_N1_TO1 activations become quantized clamp
 bounds. The converter calculates Q31 multipliers and exponents from scale
 ratios; exponents below -31 flush to zero, and those above 30 are rejected.
-Execution uses the operator contract's double rounding. Results are not
-promised to match a TensorFlow Lite build configured for single rounding.
+Execution uses the operator contract's double rounding. The outputs of the
+files the tests build and of 300 random add layers, 163,600 values, equal those
+of the reference kernels of `ai-edge-litert` 1.0.1; its optimized kernels
+differed in 4 of them. Results are not promised to match a build configured
+for single rounding.
 Unsupported operators and graph structures fail conversion with an error;
 they are not omitted. This is a model subset, not a general TensorFlow Lite
 interpreter or an ONNX importer.
@@ -62,6 +66,13 @@ rejected. Shapes and quantization connections are derived in layer order.
 | `depthwise_conv2d` | as `conv2d`; `channels` is a multiple of the input's | as `conv2d` |
 | `max_pool2d`, `average_pool2d` | `kernel` | `stride`, `dilation`, `padding`, `activation` |
 | `reshape` | `shape` | none |
+| `add` | `other`, `multiplier`, `shift`, `output_zero_point` | `left_shift`, `activation` |
+
+Every layer may have an `input`, the number of the earlier layer it reads, -1
+for the model's input; without one it reads the layer before it. The `other`
+of an add is the number of its second tensor's layer. Its `multiplier` and
+`shift` hold three values, for the two inputs and for their sum, with shifts
+of 0 or less; `left_shift` is 20 by default.
 
 Weights are flat output-major arrays (OHWI for convolution), containing
 -127 through 127; those of a depthwise layer have the output last (HWO). Bias is null/absent or one int32 per output channel.
