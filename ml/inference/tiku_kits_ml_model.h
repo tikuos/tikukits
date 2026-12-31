@@ -12,6 +12,7 @@
 #ifndef TIKU_KITS_ML_MODEL_H_
 #define TIKU_KITS_ML_MODEL_H_
 #include <kernel/compute/nn/tiku_nn_add.h>
+#include <kernel/compute/nn/tiku_nn_softmax.h>
 #include "../operators/tiku_kits_ml_cnn.h"
 
 /** @brief Operators supported by the int8 model executor. */
@@ -21,7 +22,8 @@ typedef enum {
     TIKU_KITS_ML_LAYER_POOL2D = 2,
     TIKU_KITS_ML_LAYER_RESHAPE = 3,
     TIKU_KITS_ML_LAYER_DEPTHWISE = 4,
-    TIKU_KITS_ML_LAYER_ADD = 5
+    TIKU_KITS_ML_LAYER_ADD = 5,
+    TIKU_KITS_ML_LAYER_SOFTMAX = 6
 } tiku_kits_ml_layer_kind_t;
 
 /* Where a layer takes a tensor from: 0 is the layer before it, and for the first
@@ -38,6 +40,12 @@ typedef struct {
     tiku_nn_add_t sum;
 } tiku_kits_ml_add_t;
 
+/** @brief A softmax over the channels of each place of an image. */
+typedef struct {
+    tiku_kits_ml_shape_t shape;
+    tiku_nn_softmax_t scale;
+} tiku_kits_ml_softmax_t;
+
 /** @brief Immutable operator metadata; dense consumes its input in flat order. */
 typedef struct {
     tiku_kits_ml_layer_kind_t kind;
@@ -48,6 +56,7 @@ typedef struct {
         tiku_kits_ml_shape_t reshape;
         tiku_kits_ml_depthwise_t depthwise;
         tiku_kits_ml_add_t add;
+        tiku_kits_ml_softmax_t softmax;
     } op;
     uint32_t input;                     /**< where its input comes from */
 } tiku_kits_ml_layer_t;

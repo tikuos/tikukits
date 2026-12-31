@@ -89,6 +89,7 @@ def normalize(model):
                    "depthwise_conv2d": common | weighted | spatial | {"channels"},
                    "max_pool2d": common | spatial, "average_pool2d": common | spatial,
                    "add": common | {"other", "left_shift", "multiplier", "shift", "output_zero_point"},
+                   "softmax": {"op", "input", "multiplier", "left_shift"},
                    "reshape": {"op", "input", "shape"}}
         require(op in allowed, f"unsupported layer {index}: {op}")
         require(set(source) <= allowed[op], f"unknown field in layer {index}")
@@ -99,6 +100,11 @@ def normalize(model):
         if op == "reshape":
             output = shape(source["shape"])
             require(math.prod(output) == math.prod(current), "reshape changes element count")
+        elif op == "softmax":
+            output, zero = current, -128        # with a scale of 1/256
+            require(current[2] <= 4095, "softmax over more than 4095 values")
+            integer(source["multiplier"], 0, (1 << 31)-1, "multiplier")
+            integer(source["left_shift"], 0, 31, "left shift")
         else:
             act = vector(source.get("activation", [-128, 127]), 2, -128, 127, "activation")
             require(act[0] <= act[1], "reversed activation range")
@@ -175,6 +181,9 @@ def emit_c(model, symbol):
             dense = "{" + f'{layer["inputs"]},{layer["outputs"]},{stride},{prefix}_weights,{bias},{prefix}_multiplier,{prefix}_shift,{len(layer["shift"])},{layer["input_zero_point"]},{layer["output_zero_point"]},{layer["activation"][0]},{layer["activation"][1]}' + "}"
         if op == "reshape":
             kind, field, value = "RESHAPE", "reshape", brace(layer["shape"])
+        elif op == "softmax":
+            kind, field = "SOFTMAX", "softmax"
+            value = brace([brace(layer["input_shape"]), brace([layer["multiplier"], layer["left_shift"]])])
         elif op == "add":
             scales = list(zip([layer["input_zero_point"], layer["other_zero_point"]], layer["multiplier"], layer["shift"]))
             rest = [layer["left_shift"], layer["multiplier"][2], layer["shift"][2], layer["output_zero_point"], *layer["activation"]]
@@ -203,7 +212,7 @@ def round_away(value):
     return int(math.copysign(math.floor(abs(value)+0.5), value))
 
 
-def quant_multiplier(scale):
+def quant_multiplier(scale, most=30):
     require(math.isfinite(scale) and scale > 0, "invalid effective scale")
     fraction, exponent = math.frexp(scale)
     multiplier = round_away(fraction*(1 << 31))
@@ -212,7 +221,7 @@ def quant_multiplier(scale):
         exponent += 1
     if exponent < -31:
         return 0, 0
-    require(exponent <= 30, "effective scale exceeds supported left shift")
+    require(exponent <= most, "effective scale exceeds supported left shift")
     return multiplier, exponent
 
 
@@ -231,7 +240,9 @@ def read_tflite(data):
         require(not t.IsVariable() and t.Sparsity() is None, "variable or sparse tensor")
         dims = [t.Shape(i) for i in range(t.ShapeLength())]
         require(dims and all(x > 0 for x in dims), "empty or dynamic tensor shape")
-        require(t.ShapeSignatureLength() == 0 or [t.ShapeSignature(i) for i in range(t.ShapeSignatureLength())] == dims, "dynamic shape signature")
+        # Converters leave the batch open in the signature, -1 where the shape has 1.
+        signature = [t.ShapeSignature(i) for i in range(t.ShapeSignatureLength())]
+        require(not signature or signature == dims or (dims[0] == 1 and signature == [-1, *dims[1:]]), "dynamic shape signature")
         return t, dims
 
     def image(dims):
@@ -255,6 +266,12 @@ def read_tflite(data):
             require(t.Type() == tf.TensorType.INT8 and len(scales) == 1 and -128 <= zeros[0] <= 127, "activations must be per-tensor int8")
         return scales, zeros, q.QuantizedDimension()
 
+    def computed(t):
+        """Whether a tensor has no data in the file: converters number an empty buffer."""
+        require(0 <= t.Buffer() < model.BuffersLength(), "invalid buffer")
+        b = model.Buffers(t.Buffer())
+        return b.DataLength() == 0 and b.Offset() == 0 and b.Size() == 0
+
     def constant(t, count, code):
         index = t.Buffer()
         require(0 <= index < model.BuffersLength(), "invalid constant buffer")
@@ -277,7 +294,7 @@ def read_tflite(data):
     inp, dims = tensor(current)
     iq, iz, _ = quant(inp, True)
     result = {"version": 1, "input_shape": image(dims), "input_zero_point": iz[0], "layers": []}
-    require(inp.Buffer() == 0, "model input cannot be constant")
+    require(computed(inp), "model input cannot be constant")
     written = {current: -1}             # tensors, and the layers that write them
     for position in range(graph.OperatorsLength()):
         operator = graph.Operators(position)
@@ -290,21 +307,25 @@ def read_tflite(data):
         opcode = model.OperatorCodes(operator.OpcodeIndex())
         code = max(opcode.BuiltinCode(), opcode.DeprecatedBuiltinCode())
         # These versions share the int8 tensor and option fields consumed below.
-        versions = {tf.BuiltinOperator.CONV_2D: (1, 3), tf.BuiltinOperator.DEPTHWISE_CONV_2D: (1, 3), tf.BuiltinOperator.FULLY_CONNECTED: (1, 4, 9, 12), tf.BuiltinOperator.MAX_POOL_2D: (1, 2), tf.BuiltinOperator.AVERAGE_POOL_2D: (1, 2), tf.BuiltinOperator.RESHAPE: (1,), tf.BuiltinOperator.ADD: (1, 2)}
+        versions = {tf.BuiltinOperator.CONV_2D: (1, 3), tf.BuiltinOperator.DEPTHWISE_CONV_2D: (1, 3), tf.BuiltinOperator.FULLY_CONNECTED: (1, 4, 9, 12), tf.BuiltinOperator.MAX_POOL_2D: (1, 2), tf.BuiltinOperator.AVERAGE_POOL_2D: (1, 2), tf.BuiltinOperator.RESHAPE: (1,), tf.BuiltinOperator.ADD: (1, 2), tf.BuiltinOperator.SOFTMAX: (1, 2)}
         require(code in versions and opcode.Version() in versions[code], f"unsupported opcode/version {code}/{opcode.Version()}")
         output_index = int(operator.Outputs(0))
         require(output_index not in written, "tensor written twice or in-place graph")
         out, outdims = tensor(output_index)
-        require(out.Buffer() == 0, "operator output cannot be constant")
+        require(computed(out), "operator output cannot be constant")
         oq, oz, _ = quant(out, True)
         inshape, outshape = image(dims), image(outdims)
-        names = {tf.BuiltinOperator.CONV_2D: "Conv2DOptions", tf.BuiltinOperator.DEPTHWISE_CONV_2D: "DepthwiseConv2DOptions", tf.BuiltinOperator.FULLY_CONNECTED: "FullyConnectedOptions", tf.BuiltinOperator.MAX_POOL_2D: "Pool2DOptions", tf.BuiltinOperator.AVERAGE_POOL_2D: "Pool2DOptions", tf.BuiltinOperator.RESHAPE: "ReshapeOptions", tf.BuiltinOperator.ADD: "AddOptions"}
+        names = {tf.BuiltinOperator.CONV_2D: "Conv2DOptions", tf.BuiltinOperator.DEPTHWISE_CONV_2D: "DepthwiseConv2DOptions", tf.BuiltinOperator.FULLY_CONNECTED: "FullyConnectedOptions", tf.BuiltinOperator.MAX_POOL_2D: "Pool2DOptions", tf.BuiltinOperator.AVERAGE_POOL_2D: "Pool2DOptions", tf.BuiltinOperator.RESHAPE: "ReshapeOptions", tf.BuiltinOperator.ADD: "AddOptions", tf.BuiltinOperator.SOFTMAX: "SoftmaxOptions"}
         name = names[code]
-        require(operator.BuiltinOptionsType() == getattr(tf.BuiltinOptions, name), "opcode/options mismatch")
         table = operator.BuiltinOptions()
-        require(table is not None, "missing operator options")
         options = getattr(tf, name)()
-        options.Init(table.Bytes, table.Pos)
+        if operator.BuiltinOptionsType() == tf.BuiltinOptions.NONE and table is None:
+            # A reshape with its shape as a tensor may go without options.
+            require(code == tf.BuiltinOperator.RESHAPE and operator.InputsLength() == 2, "missing operator options")
+        else:
+            require(operator.BuiltinOptionsType() == getattr(tf.BuiltinOptions, name), "opcode/options mismatch")
+            require(table is not None, "missing operator options")
+            options.Init(table.Bytes, table.Pos)
         if code == tf.BuiltinOperator.RESHAPE:
             require(operator.InputsLength() in (1, 2) and iq == oq and iz == oz, "reshape changes quantization")
             if operator.InputsLength() == 2:
@@ -316,6 +337,13 @@ def read_tflite(data):
             require(len(target) == len(outdims) and target.count(-1) <= 1 and all(a == b or a == -1 for a, b in zip(target, outdims)), "reshape options disagree with output")
             require(math.prod(dims) == math.prod(outdims), "reshape changes size")
             layer = {"op": "reshape", "shape": outshape}
+        elif code == tf.BuiltinOperator.SOFTMAX:
+            require(operator.InputsLength() == 1 and outdims == dims, "softmax takes one tensor and keeps its shape")
+            require(oq[0] == 1/256 and oz[0] == -128, "softmax output must have scale 1/256 and zero point -128")
+            require(options.Beta() > 0, "softmax beta must be positive")
+            multiplier, exponent = quant_multiplier(min(options.Beta()*iq[0]*(1 << 26), (1 << 31)-1), 31)
+            require(exponent >= 0, "softmax input scale is too small")
+            layer = {"op": "softmax", "multiplier": multiplier, "left_shift": exponent}
         elif code == tf.BuiltinOperator.ADD:
             require(operator.InputsLength() == 2 and operator.Inputs(1) in written, "add takes two earlier tensors")
             second, sdims = tensor(operator.Inputs(1))

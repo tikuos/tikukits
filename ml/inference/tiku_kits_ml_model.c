@@ -61,6 +61,8 @@ static tiku_nn_shape_t shape_of(const tiku_kits_ml_model_t *m, uint32_t t)
         return l->op.reshape;
     case TIKU_KITS_ML_LAYER_ADD:
         return l->op.add.shape;
+    case TIKU_KITS_ML_LAYER_SOFTMAX:
+        return l->op.softmax.shape;
     default:
         return none;
     }
@@ -85,6 +87,7 @@ static int32_t zero_of(const tiku_kits_ml_model_t *m, uint32_t t)
     l = &m->layers[t - 1U];
     return l->kind == TIKU_KITS_ML_LAYER_POOL2D ? l->op.pool.zero_point :
            l->kind == TIKU_KITS_ML_LAYER_ADD ? l->op.add.sum.output_zero_point :
+           l->kind == TIKU_KITS_ML_LAYER_SOFTMAX ? INT8_MIN :
            rows_of(l)->output_zero_point;
 }
 
@@ -154,6 +157,13 @@ static int joined(const tiku_kits_ml_model_t *m, uint32_t i, size_t *scratch)
             return 0;
         }
         break;
+    case TIKU_KITS_ML_LAYER_SOFTMAX:
+        if (!fits(m, i, in, l->op.softmax.shape) ||
+            l->op.softmax.shape.channels > TIKU_NN_SOFTMAX_DEPTH ||
+            !tiku_nn_softmax_valid(&l->op.softmax.scale)) {
+            return 0;
+        }
+        break;
     default:
         return 0;
     }
@@ -211,20 +221,22 @@ static int suits(size_t size, size_t than, size_t bytes)
     return than < bytes ? size > than : size >= bytes && size < than;
 }
 
-/** @brief Give the output of layer @p i, @p bytes long, a place: that of a sum's
- *         operand read here for the last time, else the free one that suits it
- *         best, else a new one.  @return TIKU_KITS_ML_MODEL_HELD without one. */
+/** @brief Give the output of layer @p i, @p bytes long, a place: for a sum and a
+ *         softmax that of an operand read here for the last time, else the free one
+ *         that suits it best, else a new one.
+ *  @return TIKU_KITS_ML_MODEL_HELD without one. */
 static uint32_t put(const tiku_kits_ml_model_t *m, uint32_t i, size_t bytes,
                     places_t *p)
 {
     const tiku_kits_ml_layer_t *l = &m->layers[i];
     const int sum = l->kind == TIKU_KITS_ML_LAYER_ADD;
+    const int over = sum || l->kind == TIKU_KITS_ML_LAYER_SOFTMAX;
     const uint32_t in = held(m, taken(i, l->input));
     const uint32_t other = sum ? held(m, taken(i, l->op.add.other)) : in;
     uint32_t best = TIKU_KITS_ML_MODEL_HELD, k;
     for (k = 0; k < p->count; ++k) {
-        if (sum && p->last[k] == i && (p->tensor[k] == in || p->tensor[k] == other)) {
-            best = k;                   /* added in place */
+        if (over && p->last[k] == i && (p->tensor[k] == in || p->tensor[k] == other)) {
+            best = k;                   /* computed in place */
             break;
         }
         if (p->last[k] < i && (best == TIKU_KITS_ML_MODEL_HELD ||
@@ -405,6 +417,10 @@ static tiku_kits_ml_dense_status_t run_layer(const tiku_kits_ml_layer_t *l,
     case TIKU_KITS_ML_LAYER_ADD:
         return tiku_nn_add_s8(&l->op.add.sum,in,r->other == OUTSIDE ? input : work + r->other,out,
                               tiku_nn_shape_size(l->op.add.shape));
+    case TIKU_KITS_ML_LAYER_SOFTMAX:
+        return tiku_nn_softmax_s8(&l->op.softmax.scale,in,out,
+                                  (size_t)l->op.softmax.shape.height * l->op.softmax.shape.width,
+                                  l->op.softmax.shape.channels);
     default:
         return TIKU_KITS_ML_DENSE_ERR_PARAM;
     }
