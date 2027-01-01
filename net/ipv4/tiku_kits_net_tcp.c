@@ -197,6 +197,27 @@ rx_free(const tiku_kits_net_tcp_conn_t *c)
     return (TIKU_KITS_NET_TCP_RX_BUF_SIZE - 1) - rx_available(c);
 }
 
+/** Room a sender waits for: a whole segment, or half of a small buffer. */
+#define RX_ROOM \
+    ((TIKU_KITS_NET_TCP_MSS) < TIKU_KITS_NET_TCP_RX_BUF_SIZE / 2 \
+     ? (TIKU_KITS_NET_TCP_MSS) : TIKU_KITS_NET_TCP_RX_BUF_SIZE / 2)
+
+/**
+ * @brief Set the receive window after a read.
+ * @return 1 when a sender stopped by the old window has to hear of the new
+ *         one: no segment of its own will bring the next ACK.
+ */
+static int
+rx_reopened(tiku_kits_net_tcp_conn_t *c)
+{
+    uint16_t old = c->rcv_wnd;
+
+    c->rcv_wnd = rx_free(c);
+    return c->state == TIKU_KITS_NET_TCP_STATE_ESTABLISHED &&
+           ((old == 0 && c->rcv_wnd > 0) ||
+            (old < RX_ROOM && c->rcv_wnd >= RX_ROOM));
+}
+
 /**
  * @brief Write data into the RX ring buffer (FRAM).
  *
@@ -1319,9 +1340,9 @@ tiku_kits_net_tcp_send(tiku_kits_net_tcp_conn_t *conn,
 /*
  * Copies up to @p buf_len bytes from the ring buffer into the
  * caller's SRAM buffer (FRAM reads do not require MPU unlock).
- * Advances the tail pointer, updates the receive window, and if
- * the window was zero and has now opened, sends a window-update
- * ACK to unblock the peer.
+ * Advances the tail pointer and updates the receive window.  Sends
+ * a window-update ACK when the window was zero, or under a segment,
+ * and a stopped peer can now send again.
  * Returns the number of bytes actually read (0 if empty or NULL).
  */
 
@@ -1337,7 +1358,6 @@ tiku_kits_net_tcp_read(tiku_kits_net_tcp_conn_t *conn,
     uint16_t to_read;
     uint16_t first;
     uint16_t tail;
-    uint16_t old_wnd;
 
     if (conn == (void *)0 || buf == (void *)0 || buf_len == 0) {
         return 0;
@@ -1363,14 +1383,7 @@ tiku_kits_net_tcp_read(tiku_kits_net_tcp_conn_t *conn,
 
     conn->rx_tail = (tail + to_read) % TIKU_KITS_NET_TCP_RX_BUF_SIZE;
 
-    /* Update receive window */
-    old_wnd = conn->rcv_wnd;
-    conn->rcv_wnd = rx_free(conn);
-
-    /* If window was zero and now opened, send a window update ACK
-     * to unblock the peer */
-    if (old_wnd == 0 && conn->rcv_wnd > 0 &&
-        conn->state == TIKU_KITS_NET_TCP_STATE_ESTABLISHED) {
+    if (rx_reopened(conn)) {
         tcp_send_segment(conn, TIKU_KITS_NET_TCP_FLAG_ACK,
                          conn->snd_nxt, (void *)0, 0);
     }
@@ -1499,8 +1512,7 @@ uint16_t tiku_kits_net_tcp_read_deferred(tiku_kits_net_tcp_conn_t *c,uint8_t *ou
     uint16_t first=TIKU_KITS_NET_TCP_RX_BUF_SIZE-c->rx_tail;if(first>n)first=n;
     memcpy(out,c->rx_buf+c->rx_tail,first);if(n>first)memcpy(out+first,c->rx_buf,n-first);
     c->rx_tail=(c->rx_tail+n)%TIKU_KITS_NET_TCP_RX_BUF_SIZE;
-    uint16_t old=c->rcv_wnd;c->rcv_wnd=rx_free(c);
-    if(!old&&c->rcv_wnd&&c->state==TIKU_KITS_NET_TCP_STATE_ESTABLISHED)c->deferred|=2u;
+    if(rx_reopened(c))c->deferred|=2u;
     return n;
 }
 void tiku_kits_net_tcp_deferred_poll(void)

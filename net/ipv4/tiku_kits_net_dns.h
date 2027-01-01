@@ -243,6 +243,14 @@ int8_t tiku_kits_net_dns_resolve(const char *hostname);
 int8_t tiku_kits_net_dns_poll(void);
 
 /**
+ * @brief Whether a reply waits for tiku_kits_net_dns_poll().
+ *
+ * A caller that asks often can poll as soon as it does, without the
+ * polls that count as retries.
+ */
+int tiku_kits_net_dns_answered(void);
+
+/**
  * @brief Get the current resolver state.
  *
  * @return Current DNS state (IDLE, SENT, DONE, or ERROR).

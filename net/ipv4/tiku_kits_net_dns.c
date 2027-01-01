@@ -1009,6 +1009,16 @@ int8_t tiku_kits_net_dns_poll(void)
 /*---------------------------------------------------------------------------*/
 
 /**
+ * @brief Whether a reply waits for tiku_kits_net_dns_poll().
+ */
+int tiku_kits_net_dns_answered(void)
+{
+    return dns_state == TIKU_KITS_NET_DNS_STATE_SENT && dns_reply_ready;
+}
+
+/*---------------------------------------------------------------------------*/
+
+/**
  * @brief Return the current resolver state.
  *
  * IDLE = no query active, SENT = query in flight, DONE = address
