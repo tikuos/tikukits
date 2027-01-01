@@ -542,7 +542,8 @@ typedef struct tiku_kits_net_tcp_conn {
 
     /* --- Receive sequence variables --- */
     uint32_t rcv_nxt;    /**< Next expected sequence number from peer */
-    uint16_t rcv_wnd;    /**< Advertised receive window */
+    uint16_t rcv_wnd;    /**< Receive window: the room in rx_buf */
+    uint16_t rcv_told;   /**< Window of the last segment sent to the peer */
 
     /* --- RX ring buffer (FRAM-backed) --- */
     uint8_t  *rx_buf;    /**< Pointer to FRAM ring buffer storage */

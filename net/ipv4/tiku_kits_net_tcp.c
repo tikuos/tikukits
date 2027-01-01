@@ -202,20 +202,27 @@ rx_free(const tiku_kits_net_tcp_conn_t *c)
     ((TIKU_KITS_NET_TCP_MSS) < TIKU_KITS_NET_TCP_RX_BUF_SIZE / 2 \
      ? (TIKU_KITS_NET_TCP_MSS) : TIKU_KITS_NET_TCP_RX_BUF_SIZE / 2)
 
+/** Growth a sender is told of: two segments, or half of a small buffer. */
+#define RX_GROWTH \
+    (2U * (TIKU_KITS_NET_TCP_MSS) < TIKU_KITS_NET_TCP_RX_BUF_SIZE / 2 \
+     ? 2U * (TIKU_KITS_NET_TCP_MSS) : TIKU_KITS_NET_TCP_RX_BUF_SIZE / 2)
+
 /**
  * @brief Set the receive window after a read.
- * @return 1 when a sender stopped by the old window has to hear of the new
- *         one: no segment of its own will bring the next ACK.
+ * @return 1 when the peer has to hear of it: the window it was told stopped
+ *         it, or holds it to less than the buffer takes, and the next ACK
+ *         comes only with its next segment.
  */
 static int
 rx_reopened(tiku_kits_net_tcp_conn_t *c)
 {
-    uint16_t old = c->rcv_wnd;
+    uint16_t told = c->rcv_told;
 
     c->rcv_wnd = rx_free(c);
     return c->state == TIKU_KITS_NET_TCP_STATE_ESTABLISHED &&
-           ((old == 0 && c->rcv_wnd > 0) ||
-            (old < RX_ROOM && c->rcv_wnd >= RX_ROOM));
+           ((told == 0 && c->rcv_wnd > 0) ||
+            (told < RX_ROOM && c->rcv_wnd >= RX_ROOM) ||
+            (c->rcv_wnd > told && (uint16_t)(c->rcv_wnd - told) >= RX_GROWTH));
 }
 
 /**
@@ -501,6 +508,7 @@ tcp_send_segment(tiku_kits_net_tcp_conn_t *c, uint8_t flags,
     /* Window */
     tcp[14] = (uint8_t)(c->rcv_wnd >> 8);
     tcp[15] = (uint8_t)(c->rcv_wnd & 0xFF);
+    c->rcv_told = c->rcv_wnd;
     /* Checksum placeholder */
     tcp[16] = 0; tcp[17] = 0;
     /* Urgent pointer */

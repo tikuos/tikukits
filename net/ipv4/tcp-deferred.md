@@ -14,7 +14,8 @@ bytes while the output request remains pending.
 
 `read_deferred()` copies at most 512 bytes from the receive ring. Opening a
 receive window that was closed, or too small for a segment, records a pending
-ACK without calling the link provider.
+ACK without calling the link provider. So does a window that has grown by two
+segments, or by half of a small buffer, since the last segment sent.
 The caller owns the copied output and retains no pointer into the receive ring.
 
 `deferred_poll()` attempts one connection's pending data or window ACK per call.
