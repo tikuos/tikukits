@@ -19,7 +19,8 @@
  * Design constraints for ultra-low-power embedded targets:
  * - Static allocation only (no heap)
  * - Fixed maximum connections (compile-time configurable)
- * - No out-of-order segment reassembly (OOO segments dropped)
+ * - Segments ahead of missing bytes kept in the RX ring, as far as
+ *   TIKU_KITS_NET_TCP_RX_RUNS goes; no selective acknowledgment
  * - No congestion control (assume controlled/point-to-point link)
  * - No urgent data, no Nagle, no window scaling
  * - MSS option only (negotiated during SYN exchange)
@@ -283,8 +284,7 @@
 #if defined(PLATFORM_NORDIC) || defined(PLATFORM_ESP32C61)
 /* The advertised receive window (rx_free of this buffer) must comfortably
  * exceed the peer's segment size: the https builds run MTU 576 (MSS 536),
- * and with this stack's in-order-only reassembly a 512 B window -- SMALLER
- * than one MSS -- tail-truncates every window-boundary segment, turning an
+ * and a 512 B window -- SMALLER than one MSS -- tail-truncates every window-boundary segment, turning an
  * 11 KB TLS server flight into a chain of peer-RTO retransmit stalls slow
  * enough that impatient CDNs RST the handshake.  ~4 MSS keeps the flight
  * streaming. */
@@ -428,6 +428,22 @@
     (TIKU_KITS_NET_MTU - 20 - TIKU_KITS_NET_TCP_HDR_LEN)
 #endif
 
+/**
+ * @brief Runs of bytes a connection keeps that arrived ahead of missing ones.
+ *
+ * The bytes lie in the RX ring, in the room the window has promised, so a run
+ * costs the 8 bytes of its two sequence numbers. A segment that needs one run
+ * more is dropped. With 0 each segment ahead is dropped, and the peer sends
+ * again all that followed a lost one.
+ */
+#ifndef TIKU_KITS_NET_TCP_RX_RUNS
+#if TIKU_KITS_NET_TCP_RX_BUF_SIZE >= 4 * TIKU_KITS_NET_TCP_MSS
+#define TIKU_KITS_NET_TCP_RX_RUNS           4
+#else
+#define TIKU_KITS_NET_TCP_RX_RUNS           0
+#endif
+#endif
+
 /*---------------------------------------------------------------------------*/
 /* TX SEGMENT POOL SIZING                                                    */
 /*---------------------------------------------------------------------------*/
@@ -549,6 +565,14 @@ typedef struct tiku_kits_net_tcp_conn {
     uint8_t  *rx_buf;    /**< Pointer to FRAM ring buffer storage */
     uint16_t  rx_head;   /**< Write position (incoming data) */
     uint16_t  rx_tail;   /**< Read position (application reads) */
+#if TIKU_KITS_NET_TCP_RX_RUNS
+    /** Bytes kept ahead of rcv_nxt: no two runs touch or overlap. */
+    struct {
+        uint32_t from;   /**< Sequence number of the first byte */
+        uint32_t to;     /**< And of the one after the last */
+    } rx_run[TIKU_KITS_NET_TCP_RX_RUNS];
+    uint8_t   rx_runs;   /**< Runs in use, in no order */
+#endif
 
     /* --- TX retransmission queue --- */
     void     *tx_head;   /**< Head of TX segment linked list (FRAM) */

@@ -226,17 +226,19 @@ rx_reopened(tiku_kits_net_tcp_conn_t *c)
 }
 
 /**
- * @brief Write data into the RX ring buffer (FRAM).
+ * @brief Write data into the RX ring buffer (FRAM), @p ahead bytes past the
+ *        last one in order.
  *
- * Wraps around at RX_BUF_SIZE.  Caller must ensure len <= rx_free().
- * MPU is unlocked/locked around the FRAM writes.
+ * Wraps around at RX_BUF_SIZE.  Caller must ensure ahead + len <= rx_free(),
+ * and moves rx_head.  MPU is unlocked/locked around the FRAM writes.
  */
 static void
-rx_write(tiku_kits_net_tcp_conn_t *c, const uint8_t *data,
+rx_write(tiku_kits_net_tcp_conn_t *c, uint16_t ahead, const uint8_t *data,
          uint16_t len)
 {
     uint16_t first, saved;
-    uint16_t head = c->rx_head;
+    uint16_t head = (uint16_t)(((uint32_t)c->rx_head + ahead) %
+                               TIKU_KITS_NET_TCP_RX_BUF_SIZE);
 
     if (len == 0) {
         return;
@@ -254,9 +256,85 @@ rx_write(tiku_kits_net_tcp_conn_t *c, const uint8_t *data,
     }
 
     tiku_mpu_lock_nvm(saved);
-
-    c->rx_head = (head + len) % TIKU_KITS_NET_TCP_RX_BUF_SIZE;
 }
+
+/**
+ * @brief Count the @p len bytes written after the last one in order as
+ *        received.
+ */
+static void
+rx_advance(tiku_kits_net_tcp_conn_t *c, uint16_t len)
+{
+    c->rcv_nxt += len;
+    c->rx_head = (uint16_t)(((uint32_t)c->rx_head + len) %
+                            TIKU_KITS_NET_TCP_RX_BUF_SIZE);
+}
+
+#if TIKU_KITS_NET_TCP_RX_RUNS
+/**
+ * @brief Keep what fits the window of a segment ahead of missing bytes.
+ *
+ * Its run takes in those it touches.  Dropped when it touches none and every
+ * run is in use.
+ */
+static void
+rx_keep(tiku_kits_net_tcp_conn_t *c, uint32_t from, const uint8_t *data,
+        uint16_t len)
+{
+    uint32_t ahead = from - c->rcv_nxt;
+    uint16_t room = rx_free(c);
+    uint32_t to;
+    uint8_t i, n = 0;
+
+    if (len == 0 || ahead >= room) {
+        return;
+    }
+    if (len > room - ahead) {
+        len = (uint16_t)(room - ahead);
+    }
+    to = from + len;
+    rx_write(c, (uint16_t)ahead, data, len);
+
+    for (i = 0; i < c->rx_runs; i++) {
+        uint32_t f = c->rx_run[i].from, t = c->rx_run[i].to;
+
+        if (TIKU_KITS_NET_TCP_SEQ_LT(t, from) ||
+            TIKU_KITS_NET_TCP_SEQ_GT(f, to)) {
+            c->rx_run[n].from = f;
+            c->rx_run[n++].to = t;
+            continue;
+        }
+        if (TIKU_KITS_NET_TCP_SEQ_LT(f, from)) from = f;
+        if (TIKU_KITS_NET_TCP_SEQ_GT(t, to)) to = t;
+    }
+    if (n < TIKU_KITS_NET_TCP_RX_RUNS) {
+        c->rx_run[n].from = from;
+        c->rx_run[n++].to = to;
+    }
+    c->rx_runs = n;
+}
+
+/**
+ * @brief Count the kept bytes as received that no gap precedes any more.
+ */
+static void
+rx_join(tiku_kits_net_tcp_conn_t *c)
+{
+    uint8_t i, n = 0;
+
+    for (i = 0; i < c->rx_runs; i++) {
+        uint32_t f = c->rx_run[i].from, t = c->rx_run[i].to;
+
+        if (TIKU_KITS_NET_TCP_SEQ_GT(f, c->rcv_nxt)) {
+            c->rx_run[n].from = f;
+            c->rx_run[n++].to = t;
+        } else if (TIKU_KITS_NET_TCP_SEQ_GT(t, c->rcv_nxt)) {
+            rx_advance(c, (uint16_t)(t - c->rcv_nxt));
+        }
+    }
+    c->rx_runs = n;
+}
+#endif /* TIKU_KITS_NET_TCP_RX_RUNS */
 
 /*---------------------------------------------------------------------------*/
 /* CONNECTION TABLE HELPERS                                                  */
@@ -867,6 +945,9 @@ tcp_process(tiku_kits_net_tcp_conn_t *c,
         } else if (seg_seq != c->rcv_nxt &&
                    (data_len > 0 ||
                     (flags & TIKU_KITS_NET_TCP_FLAG_FIN))) {
+#if TIKU_KITS_NET_TCP_RX_RUNS
+            rx_keep(c, seg_seq, data, data_len);
+#endif
             nothing_new = 1;
         }
     }
@@ -988,8 +1069,11 @@ tcp_process(tiku_kits_net_tcp_conn_t *c,
         uint16_t accept = (data_len <= space) ? data_len : space;
 
         if (accept > 0) {
-            rx_write(c, data, accept);
-            c->rcv_nxt += accept;
+            rx_write(c, 0, data, accept);
+            rx_advance(c, accept);
+#if TIKU_KITS_NET_TCP_RX_RUNS
+            rx_join(c);
+#endif
             c->rcv_wnd = rx_free(c);
         }
 
