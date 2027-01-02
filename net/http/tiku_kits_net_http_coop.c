@@ -448,7 +448,8 @@ static uint16_t build_http10_request(const char *method, const char *host,
                                      uint8_t *buf, uint16_t max)
 {
     uint16_t p = 0u;
-    const char *agent = (ua != NULL && ua[0] != '\0') ? ua : "TikuOS/0.06";
+    const char *agent = (ua != NULL && ua[0] != '\0')
+                        ? ua : "TikuOS/" TIKU_VERSION;
 
     /* HTTP/1.0 avoids chunked transfer encoding while preserving Host + UA. */
     p = append_str(buf, p, max, method);

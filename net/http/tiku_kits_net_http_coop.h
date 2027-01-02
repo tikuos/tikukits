@@ -74,7 +74,7 @@ typedef struct {
     const char *method;             /**< "GET" or "POST" (NULL -> "GET") */
     const char *host;               /**< Target hostname (SNI + SAN check) */
     const char *path;               /**< Request path starting with '/' */
-    const char *user_agent;         /**< Optional User-Agent (NULL -> TikuOS/0.06) */
+    const char *user_agent;         /**< User-Agent (NULL -> "TikuOS/" TIKU_VERSION) */
     uint16_t    port;               /**< Remote port (0 -> 443) */
     const uint8_t *body;            /**< Optional POST body */
     uint16_t    body_len;           /**< POST body length (0 for GET) */
