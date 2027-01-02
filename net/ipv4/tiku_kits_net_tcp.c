@@ -765,6 +765,8 @@ tcp_process(tiku_kits_net_tcp_conn_t *c,
             uint8_t flags, uint16_t seg_wnd,
             const uint8_t *data, uint16_t data_len)
 {
+    uint8_t nothing_new = 0;    /* answered with an ACK, otherwise dropped */
+
 #if TIKU_KITS_NET_TCP_DEFERRED_ENABLE
     if (c->active == 2) return;
 #endif
@@ -839,19 +841,33 @@ tcp_process(tiku_kits_net_tcp_conn_t *c,
     /* ---------------------------------------------------------------
      * 3. Sequence number check (for all states except SYN_SENT)
      *
-     * Simplified: only in-order segments are accepted, where
-     * seg_seq == rcv_nxt.  Out-of-order segments are dropped
-     * and a duplicate ACK is sent.
+     * What has been received already is cut off; a segment of nothing
+     * else tells that an ACK was lost, or asks for one.  Data or a FIN
+     * ahead of missing bytes is answered with the ACK of the last byte
+     * in order, which tells the peer what is missing.
      * --------------------------------------------------------------- */
     if (c->state >= TIKU_KITS_NET_TCP_STATE_SYN_RCVD) {
-        /* For ACK-only segments (no data, no SYN/FIN), the seq
-         * should be rcv_nxt.  For data segments, seg_seq must
-         * equal rcv_nxt (in-order only). */
-        if (data_len > 0 && seg_seq != c->rcv_nxt) {
-            /* Out of order -- send dup ACK */
-            tcp_send_segment(c, TIKU_KITS_NET_TCP_FLAG_ACK,
-                             c->snd_nxt, (void *)0, 0);
-            return;
+        if (TIKU_KITS_NET_TCP_SEQ_LT(seg_seq, c->rcv_nxt)) {
+            uint32_t known;
+
+            if (flags & TIKU_KITS_NET_TCP_FLAG_SYN) {
+                seg_seq++;  /* SYN consumes one sequence number */
+                flags &= (uint8_t)~TIKU_KITS_NET_TCP_FLAG_SYN;
+            }
+            known = c->rcv_nxt - seg_seq;
+            if (known > data_len ||
+                (known == data_len &&
+                 !(flags & TIKU_KITS_NET_TCP_FLAG_FIN))) {
+                nothing_new = 1;
+            } else {
+                data += known;
+                data_len -= (uint16_t)known;
+                seg_seq = c->rcv_nxt;
+            }
+        } else if (seg_seq != c->rcv_nxt &&
+                   (data_len > 0 ||
+                    (flags & TIKU_KITS_NET_TCP_FLAG_FIN))) {
+            nothing_new = 1;
         }
     }
 
@@ -935,7 +951,7 @@ tcp_process(tiku_kits_net_tcp_conn_t *c,
 
         case TIKU_KITS_NET_TCP_STATE_LAST_ACK:
             /* ACK of the FIN -> CLOSED */
-            if (TIKU_KITS_NET_TCP_SEQ_LEQ(seg_ack, c->snd_nxt)) {
+            if (seg_ack == c->snd_nxt) {
                 if (c->event_cb) {
                     c->event_cb(c, TIKU_KITS_NET_TCP_EVT_CLOSED);
                 }
@@ -952,6 +968,12 @@ tcp_process(tiku_kits_net_tcp_conn_t *c,
         default:
             break;
         }
+    }
+
+    if (nothing_new) {
+        tcp_send_segment(c, TIKU_KITS_NET_TCP_FLAG_ACK,
+                         c->snd_nxt, (void *)0, 0);
+        return;
     }
 
     /* ---------------------------------------------------------------
@@ -981,9 +1003,10 @@ tcp_process(tiku_kits_net_tcp_conn_t *c,
     }
 
     /* ---------------------------------------------------------------
-     * 7. FIN processing
+     * 7. FIN processing, once the bytes before it have been taken
      * --------------------------------------------------------------- */
-    if (flags & TIKU_KITS_NET_TCP_FLAG_FIN) {
+    if ((flags & TIKU_KITS_NET_TCP_FLAG_FIN) &&
+        c->rcv_nxt == seg_seq + data_len) {
         /* FIN consumes one sequence number */
         c->rcv_nxt++;
         c->rcv_wnd = rx_free(c);
@@ -1016,11 +1039,6 @@ tcp_process(tiku_kits_net_tcp_conn_t *c,
 
         case TIKU_KITS_NET_TCP_STATE_FIN_WAIT_2:
             c->state = TIKU_KITS_NET_TCP_STATE_TIME_WAIT;
-            c->tw_counter = TIKU_KITS_NET_TCP_TIME_WAIT_TICKS;
-            break;
-
-        case TIKU_KITS_NET_TCP_STATE_TIME_WAIT:
-            /* Retransmitted FIN: restart timer, re-ACK */
             c->tw_counter = TIKU_KITS_NET_TCP_TIME_WAIT_TICKS;
             break;
 
