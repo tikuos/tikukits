@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 #
-# Tiku Operating System v0.06
-# Simple. Persistent. Intelligent.
+# Tiku Operating System
 # http://tiku-os.org
 #
 # Authors: Ambuj Varshney <ambuj@tiku-os.org>
